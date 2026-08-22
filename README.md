@@ -5,6 +5,9 @@
   <a href="https://pypi.org/project/bsscl-gbm/">
     <img src="https://img.shields.io/pypi/v/bsscl-gbm.svg" alt="PyPI Version">
   </a>
+  <a href="https://pepy.tech/project/bsscl-gbm">
+    <img src="https://static.pepy.tech/badge/bsscl-gbm" alt="Downloads">
+  </a>
   <a href="https://opensource.org/licenses/Apache-2.0">
     <img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License">
   </a>
