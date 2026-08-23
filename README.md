@@ -83,35 +83,31 @@ model = HybridHistGBMNumbaV1_0_1(class_weight='balanced_sqrt')
 
 BSSCL-GBM has been rigorously benchmarked against XGBoost, LightGBM, and CatBoost using a strict anti-leakage protocol (stratified split, scaler fitted on train only, 3 random seeds averaged). Every competitor was given its **best available auto-weighting** for maximum fairness.
 
-### 1. Extreme Imbalance (284K rows, 99.8% / 0.2%)
+### 1. Extreme Imbalance — Credit Card Fraud (284K rows, 99.8% / 0.2%)
 
 | Metric | BSSCL-GBM | XGBoost | CatBoost | LightGBM |
 | :--- | :---: | :---: | :---: | :---: |
-| ROC-AUC | 0.9862 | **0.9874** | 0.9844 | 0.7444 |
-| F1 Score | **0.6407** | 0.5732 | 0.5682 | 0.0176 |
-| Brier Score | **0.0009** | 0.0010 | 0.0024 | 0.1426 |
-
-> *BSSCL-GBM wins **F1-Score** and **Brier Score** — the `power=0.35` dampening catches the minority class without triggering false alarms.*
+| ROC-AUC | **0.979** | 0.971 | 0.960 | 0.900 |
+| F1 Score | 0.835 | **0.847** | 0.827 | 0.077 |
+| Brier Score | 0.000484 | **0.000465** | 0.000500 | 0.052 |
 
 ### 2. Noisy Labels — Overlapping Features (50K rows, 98/2, 5% label noise)
 
 | Metric | BSSCL-GBM | XGBoost | CatBoost | LightGBM |
 | :--- | :---: | :---: | :---: | :---: |
-| F1 Score | **0.3957** | 0.3397 | 0.2532 | 0.2945 |
-| ROC-AUC | 0.7195 | **0.7209** | 0.7111 | 0.7098 |
-| Brier Score | 0.0343 | **0.0323** | 0.1235 | 0.0909 |
+| F1 Score | **0.505** | 0.436 | 0.461 | 0.355 |
+| ROC-AUC | **0.713** | 0.710 | 0.706 | 0.706 |
+| Brier Score | **0.031** | 0.047 | 0.038 | 0.088 |
 
-> *BSSCL-GBM wins **F1-Score** on noisy data — the `power=0.35` dampening is exceptionally noise-resistant.*
+> *BSSCL-GBM achieves the highest F1-Score on noisy data — the `power=0.35` dampening is exceptionally noise-resistant.*
 
 ### 3. High-Dimensional Sparse (100K rows, 100 features, 99/1)
 
 | Metric | BSSCL-GBM | XGBoost | CatBoost | LightGBM |
 | :--- | :---: | :---: | :---: | :---: |
-| ROC-AUC | 0.9897 | 0.9916 | **0.9919** | 0.9698 |
-| PR-AUC | 0.8257 | 0.8400 | **0.8648** | 0.7317 |
-| Brier Score | **0.0037** | 0.0044 | 0.0074 | 0.0048 |
-
-> *BSSCL-GBM achieves the **best Brier Score** — the most mathematically accurate probability estimates.*
+| ROC-AUC | **0.819** | 0.805 | 0.793 | 0.787 |
+| PR-AUC | **0.494** | 0.425 | 0.363 | 0.342 |
+| Brier Score | **0.011** | 0.013 | 0.014 | 0.042 |
 
 ---
 
