@@ -9,7 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
         exclude:
           # NumPy 2.0+ requires Python 3.9+, but Numba may not support all combos
           - os: windows-latest
@@ -27,7 +27,14 @@ jobs:
         python -m pip install --upgrade pip
         pip install pytest pytest-cov ruff mypy scikit-learn bandit safety
         pip install -e .
-        
+
+    - name: Install packages for the optional functions (their tests are skipped without them)
+      continue-on-error: true
+      run: |
+        pip install pandas
+        pip install onnx onnxruntime
+        pip install shap
+
     - name: Run Ruff (Static Analysis)
       run: |
         ruff check src/ --ignore E722,PLR0124,F841,SIM102,RUF059,BLE001,F821,PERF402,UP035,UP006,I001

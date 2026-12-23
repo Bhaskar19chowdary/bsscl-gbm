@@ -7,8 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.1.0] - 2026-12-23
 Repair release. The final test of 1.0.1 (145 general, 100 small imbalanced and 14 rare-event data sets, all functions, all settings)
-found 20 faults. All of them are repaired, each with a test that fails on 1.0.1 (`tests/test_repairs.py`). Models have to be trained
-again to profit from this; saved models of 1.0.x still load and give their old predictions.
+found 20 faults. 19 are repaired here, each with a test that fails on 1.0.1 (`tests/test_repairs.py`); the last one, an outdated package on
+PyPI, ends with the upload of this version. Models have to be trained again to profit from this; saved models of 1.0.x still load and give
+their old predictions.
 
 ### Fixed
 - **Categories** were divided wrongly with the default leaf growth (close to guessing). They are now split properly, up to 254 per column, for classes and numbers.
@@ -19,7 +20,7 @@ again to profit from this; saved models of 1.0.x still load and give their old p
 - **`cross_val_score` and `score`** did not work for numbers and ignored 15 settings.
 - **A target of numbers** with default settings was treated as hundreds of classes.
 - **`predict_proba_batch_parallel`** could hang, and both parallel functions were slower than `predict`; they now call it.
-- **scikit-learn:** `clone`, `GridSearchCV`, `Pipeline` and `set_params` work; `check_estimator` passes.
+- **scikit-learn:** `clone`, `GridSearchCV`, `Pipeline` and `set_params` work; `check_estimator` passes, except for the checks that a row weight of 2 equals the same row twice.
 - **pandas tables, lists and row weights** (`sample_weight`) are accepted.
 - **A wrong number of columns** in `predict` is an error instead of a wrong answer.
 - **Settings that did nothing** now work: `max_leaves`, `interaction_constraints`, `class_weight` as a dict, `custom_objective` with more than two classes, `scale_pos_weight` with the default objective.
@@ -31,10 +32,11 @@ again to profit from this; saved models of 1.0.x still load and give their old p
 - **8-bit bins** were lost from 28 columns on.
 - **Two trainings at the same time** took 50 to 230 times as long as one (5,000 to 20,000 rows, 2 cores), because the threads waited for each
   other. The price of using several cores is now measured during the training: 1.4 to 1.8 times.
-- **Several Python threads** could stop the whole program (numba's "workqueue" threads, for example on a Mac without OpenMP) and gave
-  results that changed from run to run; **forked processes** (`multiprocessing.Pool` on Linux) were killed and the program waited for ever.
-- Also: DART multiplied all trees twice and failed for more than two classes; early stopping kept too many trees when it never
-  stopped; a leaf was closed when its best split was too small, even if another split was possible; more than 32,767 columns.
+- **Several Python threads** that trained at once could stop the whole program (with numba's "workqueue" threads, for example on a Mac
+  without OpenMP), and **forked processes** (`multiprocessing.Pool` on Linux) were killed, so that the program waited for ever.
+- Also: DART enlarged all trees after the training, for numbers and two classes even twice, and failed for more than two classes; early
+  stopping kept too many trees when it never stopped; a leaf was closed when its best split was too small, even if another split was
+  possible; more than 32,767 columns.
 
 ### Added
 - `BSSCLClassifier`, `BSSCLRegressor` and `BSSCLRanker`: short names that behave like scikit-learn estimators. The old names stay.
@@ -43,8 +45,23 @@ again to profit from this; saved models of 1.0.x still load and give their old p
 
 ### Changed
 - **Automatic settings**, chosen on 73 data sets and confirmed on 186 others: learning rate 0.08, 255 bins, smallest leaf weight 0.001,
-  all columns up to 10 columns and 60 % above, `reg_lambda=3`. Results are better than those of 1.0.1 on all groups of data.
-- **New engine:** see the table for the speed.
+  all columns up to 10 columns and 60 % above, `reg_lambda=3`. Data sets on which 1.1.0 is better : worse than 1.0.1 by more than 0.001,
+  none of them used for the choice: ROC-AUC 29 : 5 and log loss 42 : 6 on 52 general sets, ROC-AUC 42 : 18 on 100 small imbalanced sets,
+  PR-AUC 9 : 3 on 14 rare-event sets, RMSE 10 : 9 on 20 sets with numbers. After tuning, both versions are equal (39 sets).
+- **New engine** (seconds for 100 trees of depth 6, 20 columns, 2 cores, both versions in turn on the same computer):
+
+  | | 1.0.1 | 1.1.0 |
+  | :--- | ---: | ---: |
+  | 1,000 rows | 0.083 | 0.050 |
+  | 10,000 rows | 0.29 | 0.19 |
+  | 100,000 rows | 3.6 | 1.0 |
+  | 1,000,000 rows | 62.6 | 10.4 |
+  | 10,000 rows, 1,000 columns | 16.5 | 5.5 |
+  | 10,000 rows, 20 classes | 5.5 | 3.4 |
+  | prediction of 100,000 rows | 0.41 | 0.054 |
+  | prediction of one row | 0.000029 | 0.000015 |
+  | extra memory, 500,000 rows and 30 columns | 90 MB | 63 MB |
+  | first training after the installation (compiling) | 16 to 20 | 8 to 10 |
 - Settings keep the value that was given (`'auto'` stays `'auto'`); the values that were used are in `params_`.
 - **Ranking** weights a pair less when its scores already lie far apart and damps queries with a large sum, as LightGBM does.
 - `device='cuda'` trains on the processor and says so. The old graphics-card mode added up all rows in plain Python for every node: with
