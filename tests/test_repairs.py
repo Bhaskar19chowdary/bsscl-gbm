@@ -111,7 +111,6 @@ def test_json_gives_back_the_same_model(case, tmp_path):
         m = Ranker(random_state=0, verbose=False).fit(X, y, group=[20] * 30)
     else:
         X, y = classes(missing=0.2 if case == "missing" else 0.0)
-        X[:, 3] *= 100
         m = Model(random_state=0, verbose=False).fit(X, y)
     m.save_model(path)
     again = type(m).load_model(path)
@@ -176,8 +175,8 @@ def test_cross_validation_uses_every_setting():
             seen.append(self.get_params())
             return super().fit(*args, **kw)
 
-    Spy(**a.get_params()).cross_val_score(X, y, cv=3, scoring="accuracy")
-    assert len(seen) == 3 and all({**s, "verbose": False} == {**a.get_params(), "verbose": False} for s in seen)
+    Spy(max_leaves=3, reg_lambda=9, sampling_method="goss", random_state=0, verbose=False).cross_val_score(X, y, cv=3, scoring="accuracy")
+    assert len(seen) == 3 and all(s == a.get_params() for s in seen) and seen[0]["max_leaves"] == 3 and seen[0]["sampling_method"] == "goss"
 
 
 # ── 9  numbers without being told ────────────────────────────────────────────
@@ -375,8 +374,8 @@ def test_dart_predicts_what_it_trained():
 @pytest.mark.parametrize("K", [2, 3, 0])
 def test_early_stopping_keeps_the_best_round_even_without_stopping(K):
     X, y = classes(400, K=K) if K else values(400)
-    if K:
-        y = np.where(np.random.default_rng(0).random(400) < 0.3, 0, y)            # noise: the validation loss rises again
+    noise = np.random.default_rng(0)                                              # noise: the validation loss rises again
+    y = np.where(noise.random(400) < 0.3, 0, y) if K else y + noise.normal(0, 5, 400)
     m = (Model if K else Regressor)(n_estimators=80, learning_rate=0.3, early_stopping_rounds=1000, random_state=0, verbose=False)
     m.fit(X[:200], y[:200], eval_set=[(X[200:], y[200:])])
     best = int(np.argmin(m.val_loss_history_))
@@ -397,9 +396,17 @@ def test_more_columns_than_fit_into_16_bits():
     assert m.score(X, y) == 1.0 and m.feature_importances_.argmax() == 39_999
 
 
-def test_two_trees_of_rows_in_small_leaves():
+def test_a_leaf_looks_for_another_split_when_the_best_one_is_too_small():
+    x = np.arange(400) / 400
+    odd = np.where(np.arange(400) % 200 == 7, 1.0, 0.0)                           # 2 rows with a huge value: the best split, but not allowed
+    y = np.where(odd == 1, 500.0, np.where(x < 0.5, 0.0, 10.0))
+    m = Regressor(min_samples_leaf=20, max_depth=1, n_estimators=1, subsample=1.0, colsample_bytree=1.0, learning_rate=1.0, reg_lambda=0.0,
+                  verbose=False).fit(np.column_stack([odd, x]), y)
+    assert len(np.unique(m.predict(np.column_stack([odd, x])))) == 2
+
+
+def test_no_leaf_is_smaller_than_allowed():
     X, y = classes(500)
     m = Model(min_samples_leaf=40, max_depth=6, max_leaves=63, n_estimators=1, subsample=1.0, verbose=False, class_weight=None).fit(X, y)
-    tf, _, tv, _, _, nc, _ = m.trees[0]
     rows = np.unique(m.predict_proba(X)[:, 1], return_counts=True)[1]
-    assert rows.min() >= 40 and len(rows) >= 7                                    # leaves of allowed size exist and are really made
+    assert rows.min() >= 40 and len(rows) >= 7

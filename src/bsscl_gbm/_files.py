@@ -197,9 +197,8 @@ def from_old(model, state):
         j = ti[split, 0]
         ti[split, 1] = np.minimum(ti[split, 1] + ~missing[j], last[j] + 1)
         limit = raw_thresholds(j, ti[split, 1], cuts, model._nb)
-        # a missing value in a column that had none during training: it became 0, or fell into the first or last bin
-        unseen = 0.0 <= limit if missing.any() else np.full(len(j), state.get("binning_strategy") == "hybrid")
-        ti[split, 3] = np.where(missing[j], True, unseen)
+        # a missing value in a column that had none during training became 0 if other columns had some; else it had bin 0
+        ti[split, 3] = missing[j] | (0.0 <= limit) if missing.any() else True
     model._cats = {}
     if cats:
         warnings.warn("This model was trained by bsscl-gbm 1.0.x with categorical columns, which that version divided wrongly. "
