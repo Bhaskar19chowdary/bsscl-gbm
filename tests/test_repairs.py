@@ -214,7 +214,7 @@ def test_parallel_prediction_ends_and_is_right():
         from bsscl_gbm import HybridHistGBMNumbaV1_0_1 as Model
         r = np.random.default_rng(0)
         X = r.standard_normal((30000, 5)); y = (X[:, 0] > 0).astype(int)
-        m = Model(n_estimators=20, verbose=False).fit(X, y)
+        m = Model(n_estimators=20, random_state=0, verbose=False).fit(X, y)
         assert np.array_equal(m.predict_proba_batch_parallel(X, n_workers=2, batch_size=8000), m.predict_proba(X))
         assert np.array_equal(m.predict_batch_parallel(X, n_workers=2, batch_size=8000), m.predict(X))
     """
@@ -263,7 +263,7 @@ def test_pandas_lists_and_row_weights():
 # ── 13  wrong number of columns ──────────────────────────────────────────────
 def test_wrong_number_of_columns_is_an_error():
     X, y = classes()
-    m = Model(verbose=False).fit(X, y)
+    m = Model(random_state=0, verbose=False).fit(X, y)
     for bad in (X[:, :5], np.hstack([X, X])):
         with pytest.raises(ValueError, match="features"):
             m.predict(bad)
@@ -332,7 +332,7 @@ def test_missing_values_can_go_to_either_side():
     x = np.concatenate([np.linspace(-1, 0, 200, endpoint=False), np.linspace(0.01, 1, 200), np.full(200, np.nan)])
     for like in (0, 1):                                                           # rows without a value behave like low, then like high values
         y = np.concatenate([np.zeros(200), np.ones(200), np.full(200, like)]).astype(int)
-        m = Model(n_estimators=1, max_depth=1, subsample=1.0, learning_rate=1.0, verbose=False).fit(x[:, None], y)
+        m = Model(n_estimators=1, max_depth=1, subsample=1.0, learning_rate=1.0, random_state=0, verbose=False).fit(x[:, None], y)
         assert m.score(x[:, None], y) == 1.0
 
 
@@ -413,7 +413,7 @@ def test_more_columns_than_fit_into_16_bits():
     X = np.zeros((80, 40_000), dtype=np.float32)
     X[:, 39_999] = r.standard_normal(80)
     y = (X[:, 39_999] > 0).astype(int)
-    m = Model(n_estimators=8, colsample_bytree=1.0, learning_rate=0.5, verbose=False).fit(X, y)
+    m = Model(n_estimators=8, colsample_bytree=1.0, learning_rate=0.5, random_state=0, verbose=False).fit(X, y)
     assert m.score(X, y) == 1.0 and m.feature_importances_.argmax() == 39_999
 
 
@@ -422,12 +422,12 @@ def test_a_leaf_looks_for_another_split_when_the_best_one_is_too_small():
     odd = np.where(np.arange(400) % 200 == 7, 1.0, 0.0)                           # 2 rows with a huge value: the best split, but not allowed
     y = np.where(odd == 1, 500.0, np.where(x < 0.5, 0.0, 10.0))
     m = Regressor(min_samples_leaf=20, max_depth=1, n_estimators=1, subsample=1.0, colsample_bytree=1.0, learning_rate=1.0, reg_lambda=0.0,
-                  verbose=False).fit(np.column_stack([odd, x]), y)
+                  random_state=0, verbose=False).fit(np.column_stack([odd, x]), y)
     assert len(np.unique(m.predict(np.column_stack([odd, x])))) == 2
 
 
 def test_no_leaf_is_smaller_than_allowed():
     X, y = classes(500)
-    m = Model(min_samples_leaf=40, max_depth=6, max_leaves=63, n_estimators=1, subsample=1.0, verbose=False, class_weight=None).fit(X, y)
+    m = Model(min_samples_leaf=40, max_depth=6, max_leaves=63, n_estimators=1, subsample=1.0, random_state=0, verbose=False, class_weight=None).fit(X, y)
     rows = np.unique(m.predict_proba(X)[:, 1], return_counts=True)[1]
     assert rows.min() >= 40 and len(rows) >= 7
