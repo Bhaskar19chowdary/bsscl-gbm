@@ -28,7 +28,6 @@ from ._table import Table, make_bins, to_bins
 
 CLASSES = ("auto", "binary", "binary_focal", "multiclass")
 HISTOGRAM_BYTES = 128 * 2 ** 20                # working memory for the histograms of the open leaves
-LAB = {}                                       # switches for experiments
 
 
 def auto_settings(n, p, K):
@@ -46,10 +45,10 @@ def auto_settings(n, p, K):
     else:
         rounds = max(250, min(500, n // 6))
     return dict(
-        n_estimators=rounds, max_depth=depth, learning_rate=0.1, n_bins=255, min_child_weight=1e-3, gamma=0.0,
+        n_estimators=rounds, max_depth=depth, learning_rate=0.08, n_bins=255, min_child_weight=1e-3, gamma=0.0,
         subsample=0.5 if n > 1_000_000 else 0.75 if n > 20_000 else 0.8,
-        colsample_bytree=1.0 if p <= 10 else 0.8 if p <= 40 else 0.7,
-        max_leaves=63 if n > 10_000 else 15 if n < 2_000 else 31, **LAB.get("auto", {}))
+        colsample_bytree=1.0 if p <= 10 else 0.6,
+        max_leaves=63 if n > 10_000 else 15 if n < 2_000 else 31)
 
 
 # name: (smallest value, largest value, must be a whole number, may be None)
@@ -129,7 +128,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
     max_depth : int, None or 'auto'
         Largest depth of a tree; None = no limit. 'auto' = 3 to 6 (up to 8 for more than 10 classes), growing with the rows.
     learning_rate : float or 'auto'
-        'auto' = 0.1.
+        'auto' = 0.08.
     n_bins : int or 'auto'
         Largest number of bins per column. 'auto' = 255, which fits into 8 bits together with the bin for missing values.
     reg_lambda : float
@@ -143,7 +142,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
     subsample : float or 'auto'
         Share of the rows for each round. 'auto' = 0.8, 0.75 above 20,000 rows and 0.5 above 1,000,000 rows.
     colsample_bytree : float or 'auto'
-        Share of the columns for each round, at least two. 'auto' = 1.0 up to 10 columns, 0.8 up to 40, then 0.7.
+        Share of the columns for each round, at least two. 'auto' = 1.0 up to 10 columns, else 0.6.
     class_weight : 'balanced_sqrt', 'balanced', dict or None
         'balanced_sqrt' = (n / (classes * n_class)) ** 0.35, 'balanced' = the same with power 1, a dict gives the weight
         of each class (1 for classes that are not listed).
@@ -207,7 +206,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         Log loss, mean squared or absolute error, or NDCG after every round.
     """
 
-    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=1.0,
+    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=3.0,
                  min_samples_leaf=5, min_child_weight="auto", gamma="auto", subsample="auto", colsample_bytree="auto",
                  class_weight="balanced_sqrt", grow_policy="leaf", max_leaves="auto", binning_strategy="auto",
                  monotone_constraints=None, categorical_features=None, early_stopping_rounds=None, verbose=True,
@@ -552,9 +551,6 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         if K == 2:
             p = np.clip(np.average(y, weights=w), 1e-7, 1 - 1e-7)
             return np.array([np.log(p / (1 - p))])
-        if LAB.get("base") == "prior" and K > 2:
-            q = np.maximum(np.bincount(y, weights=w, minlength=K) / w.sum(), 1e-7)
-            return np.log(q) - np.log(q).mean()
         return np.zeros(K)
 
     def _boost(self, XT, y, w, given, start, val, own, mono, groups, params, depth, leaves, level, rng, par):
@@ -565,13 +561,8 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         dart, goss = self.boosting_type == "dart" and self.dart_rate > 0, self.sampling_method == "goss"
         mae = task == "numbers" and self.loss == "mae" and own is None
         focal = float(self.focal_gamma) if self.objective_ == "binary_focal" else 0.0
-        smooth, cat_l2 = LAB.get("cat", (10.0, 10.0))
-        cfg = np.array([self.reg_lambda, max(params["min_child_weight"], 1e-10), self.min_samples_leaf, smooth, cat_l2], dtype=np.float64)
         rows = n if goss or params["subsample"] == 1 else max(1, int(n * params["subsample"]))
-        if LAB.get("floor"):
-            columns = max(1, int(p * params["colsample_bytree"]))
-        else:
-            columns = min(p, max(2, int(p * params["colsample_bytree"] + 0.5)))
+        columns = min(p, max(2, int(p * params["colsample_bytree"] + 0.5)))
 
         # ── working memory ──
         total = int((nb + 1).sum())
@@ -589,6 +580,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
             VF, vrows = np.tile(self._base, (VT.shape[1], 1)), np.arange(VT.shape[1], dtype=np.int32)
         better, best, since = (np.greater if task == "ranking" else np.less), None, 0
         gamma, flag = float(params["gamma"]), True if par else None
+        limits = float(self.min_samples_leaf), max(float(params["min_child_weight"]), 1e-10), float(self.reg_lambda), gamma
 
         def loss_of(F_, y_, start_, GH_=None):
             """Mean loss (NDCG for ranking) of the scores; also fills the gradients when GH_ is given."""
@@ -636,19 +628,18 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
             info[1:, 1] = np.cumsum(nb[feats] + 1)[:-1]
 
             # ── one tree per class ──
-            size = lr
-            if dropped:
-                size, keep = lr / (len(dropped) + lr), len(dropped) / (len(dropped) + lr)
+            keep = 1 / (1 + lr)                 # DART: new and left-out trees together must not overshoot
+            size = lr * keep if dropped else lr
             for k in range(K):
                 idx = chosen.copy()
-                ti, tf, deep = E.grow_tree(XT, GH[k], idx, info, groups, leaves, depth, gamma, level, cfg, bool(LAB.get("gap")), hist, occ, buf, gh, flag)
-                if mae and LAB.get("mae", "median") == "median":
+                ti, tf, deep = E.grow_tree(XT, GH[k], idx, info, groups, leaves, depth, *limits, level, hist, occ, buf, gh, flag)
+                if mae:
                     E.median_leaves(ti, tf, idx, y - F[:, 0], w if given is not None else np.empty(0))
                 E.add_leaves(ti, tf, idx, F, k, size)
                 E.add_rows(XT, others, ti, tf, nb, is_cat, F, k, size, par)
                 if val is not None:
                     E.add_rows(VT, vrows, ti, tf, nb, is_cat, VF, k, size, par)
-                self._trees.append((k, size, ti[:, :4].copy(), tf[:, :3].copy(), deep))
+                self._trees.append((k, size, ti[:, :7 if self._cats else 4].copy(), tf[:, :3].copy(), deep))
             for i in dropped:                   # put the left-out trees back, a little smaller
                 for q in range(i * K, (i + 1) * K):
                     k, scale, ti, tf, deep = self._trees[q]
@@ -993,7 +984,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
 class BSSCLClassifier(ClassifierMixin, HybridHistGBMNumbaV1_0_1):
     __doc__ = HybridHistGBMNumbaV1_0_1.__doc__.replace("Histogram gradient boosting, compiled with Numba.", "Histogram gradient boosting for classes.", 1)
 
-    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=1.0,
+    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=3.0,
                  min_samples_leaf=5, min_child_weight="auto", gamma="auto", subsample="auto", colsample_bytree="auto",
                  class_weight="balanced_sqrt", grow_policy="leaf", max_leaves="auto", monotone_constraints=None,
                  categorical_features=None, early_stopping_rounds=None, verbose=False, random_state=None,
@@ -1014,7 +1005,7 @@ class BSSCLClassifier(ClassifierMixin, HybridHistGBMNumbaV1_0_1):
 class HybridHistGBMRegressorV1_0_1(RegressorMixin, HybridHistGBMNumbaV1_0_1):
     """Histogram gradient boosting for numbers. The settings are explained at HybridHistGBMNumbaV1_0_1."""
 
-    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=1.0,
+    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=3.0,
                  min_samples_leaf=5, min_child_weight="auto", gamma="auto", subsample="auto", colsample_bytree="auto",
                  grow_policy="leaf", max_leaves="auto", binning_strategy="auto", monotone_constraints=None,
                  categorical_features=None, early_stopping_rounds=None, verbose=True, random_state=None, loss="mse",
@@ -1053,7 +1044,7 @@ class HybridHistGBMRankerV1_0_1(HybridHistGBMNumbaV1_0_1):
 class BSSCLRegressor(HybridHistGBMRegressorV1_0_1):
     """Histogram gradient boosting for numbers. The settings are explained at HybridHistGBMNumbaV1_0_1."""
 
-    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=1.0,
+    def __init__(self, n_estimators="auto", max_depth="auto", learning_rate="auto", n_bins="auto", reg_lambda=3.0,
                  min_samples_leaf=5, min_child_weight="auto", gamma="auto", subsample="auto", colsample_bytree="auto",
                  grow_policy="leaf", max_leaves="auto", monotone_constraints=None, categorical_features=None,
                  early_stopping_rounds=None, verbose=False, random_state=None, loss="mse", sampling_method="uniform",

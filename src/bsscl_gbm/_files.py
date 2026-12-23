@@ -1,7 +1,7 @@
 """
 The trained model in other shapes: flat arrays for prediction, JSON files, models of version 1.0.x, ONNX and SHAP.
 
-A tree is (class, scale, ti, tf, depth):  ti = column, threshold, left child, missing goes left
+A tree is (class, scale, ti, tf, depth):  ti = column, threshold, left child, missing goes left, 3 more words for categories
                                           tf = value, gain, number of rows
 Its contribution to a score is scale * value of the leaf.
 """
@@ -34,7 +34,7 @@ def pack(trees, cuts, nb, cats):
     """feat, thr, bits, kind, left, val, off, depth, cls, any_cat: see _engine._score_block."""
     sizes = np.array([len(t[2]) for t in trees], dtype=np.int64)
     off = np.concatenate([[0], np.cumsum(sizes)])
-    ti = np.concatenate([t[2] for t in trees]) if trees else np.zeros((0, 4), dtype=np.int64)
+    ti = np.concatenate([t[2] for t in trees]) if trees else np.zeros((0, 7), dtype=np.int64)
     val = np.concatenate([t[1] * t[3][:, 0] for t in trees]) if trees else np.zeros(0)
     me, start = np.arange(len(ti)), np.repeat(off[:-1], sizes)
     leaf = ti[:, 0] < 0
@@ -44,7 +44,7 @@ def pack(trees, cuts, nb, cats):
     thr = np.full(len(ti), np.inf)
     thr[number] = raw_thresholds(feat[number], ti[number, 1], cuts, nb)
     kind = np.where(is_cat, 2, np.where(leaf | (ti[:, 3] == 1), 1, 0)).astype(np.uint8)
-    return (feat.astype(np.int32), thr, np.where(is_cat, ti[:, 1], 0).astype(np.uint64), kind,
+    return (feat.astype(np.int32), thr, ti[:, [1, 4, 5, 6]] if cats else np.zeros((1, 4), dtype=np.int64), kind,
             np.where(leaf, me, ti[:, 2] + start).astype(np.int32), val, off,
             np.array([t[4] for t in trees], dtype=np.int64), np.array([t[0] for t in trees], dtype=np.int64), bool(cats))
 
@@ -164,6 +164,7 @@ def _convert(tree, k, lr):
             order += [int(tl[v]), int(tr[v])]
             depth[int(tl[v])] = depth[int(tr[v])] = depth[v] + 1
     ti = np.array([[tf[v], tt[v], place.get(v, -1), 0] for v in order], dtype=np.int64)
+    ti = np.hstack([ti, np.zeros((len(ti), 3), dtype=np.int64)])
     return k, lr, ti, np.array([[tv[v], tg[v], 0.0] for v in order]), max(depth.values())
 
 
@@ -204,6 +205,11 @@ def from_old(model, state):
         warnings.warn("This model was trained by bsscl-gbm 1.0.x with categorical columns, which that version divided wrongly. "
                       "Please train it again.", stacklevel=4)
         model._cats = {j: {_item(v): c for v, c in state["_cat_maps"][j].items()} for j in cats}
+        for _, _, ti, _, _ in model._trees:            # bit 63 stood for all other categories; now it is the bit after the last one
+            for v in np.flatnonzero(np.isin(ti[:, 0], cats)):
+                known, bits = len(model._cats[ti[v, 0]]), int(ti[v, 1]) & (2 ** 64 - 1)
+                bits = (bits & (2 ** known - 1)) | ((bits >> 63) << known)
+                ti[v, 1] = bits - 2 ** 64 if bits >= 2 ** 63 else bits
 
     K = int(state["n_classes_"]) if task == "classes" else 1
     model._task, model.n_classes_, model.n_features_in_ = task, K, p

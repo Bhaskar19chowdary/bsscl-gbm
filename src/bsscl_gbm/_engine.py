@@ -12,15 +12,17 @@ Data layout
   needs no binning, and ONNX and SHAP use exactly the same rule.
 
 A tree is a pair of tables with one line per node (see ``grow_tree``):
-    ti = feature (-1 = leaf), threshold, left child (right = left + 1), missing goes left, first row, last row
+    ti = feature (-1 = leaf), threshold, left child (right = left + 1), missing goes left, 3 more words, first row, last row
     tf = value, gain, number of rows, lower limit, upper limit
-For a categorical feature the threshold holds a 64-bit set: bit c is 1 when category c goes left.
+For a categorical feature the threshold and the 3 words are a set of 256 bits: bit c is 1 when category c goes left.
 """
 import numpy as np
 from numba import njit, prange
 
 NO_SPLIT = -1.0e300
-CAT_BINS = 64                 # 63 categories + "all others / missing"
+CAT_BINS = 255                # 254 categories + all others
+CAT_SMOOTH, CAT_L2 = 10.0, 10.0   # groups of categories: weight of the mean gradient 0 when sorting; extra lambda
+CAT_RARE, CAT_GROUP = 10, 100     # categories with fewer rows stay on the other side; rows between two tried cuts
 PAR_WORK = 60_000             # rows x columns below which one core is faster than waking the others
 FAST = dict(cache=True, nogil=True, error_model="numpy")
 INNER = dict(FAST, no_cpython_wrapper=True, no_cfunc_wrapper=True)      # never called from Python: compiles faster
@@ -198,42 +200,58 @@ def _scan_full(h, occ, m, nb, G, H, C, lam, mcw, min_leaf, lo, hi, sign):
 
 
 @njit(**INNER)
-def _scan_category(h, occ, m, G, H, C, lam, mcw, min_leaf, smooth, cat_l2, lo, hi):
-    """Best two groups of categories: sort them by mean gradient, then one pass (Fisher 1958)."""
+def _scan_category(h, occ, m, G, H, C, lam, mcw, min_leaf, lo, hi, bits):
+    """Best two groups of categories. Two ways, the larger gain wins:
+    one category against all others, and, for larger groups, the categories sorted by mean gradient and cut in two
+    (Fisher 1958). The second way can choose among very many groups, so it has a penalty, leaves categories with few
+    rows on the other side and does not try every cut."""
     key = np.empty(CAT_BINS, dtype=np.float64)
     ids = np.empty(CAT_BINS, dtype=np.int64)
-    for i in range(m):                                 # insertion sort, stable
-        b = np.int64(occ[i])
-        k = h[b, 0] / (h[b, 1] + smooth)
-        j = i - 1
-        while j >= 0 and key[j] > k:
-            key[j + 1], ids[j + 1] = key[j], ids[j]
-            j -= 1
-        key[j + 1], ids[j + 1] = k, b
-    best, at = NO_SPLIT, -1
+    best, at, way, u = NO_SPLIT, -1, 0, 0
     bG = bH = bC = 0.0
-    GL = HL = CL = 0.0
-    for i in range(m - 1):
-        b = ids[i]
-        GL += h[b, 0]
-        HL += h[b, 1]
-        CL += h[b, 2]
-        if CL < min_leaf or HL < mcw or H - HL < mcw:
-            continue
-        if C - CL < min_leaf:
-            break
-        gain = _bounded_gain(GL, HL, G - GL, H - HL, lam + cat_l2, lo, hi, 0)
-        if gain > best:
-            best, at, bG, bH, bC = gain, i, GL, HL, CL
-    big_left = bC > C - bC
-    bits = ~np.uint64(0) if big_left else np.uint64(0)   # categories without rows here follow the larger child
     for i in range(m):
-        one = np.uint64(1) << np.uint64(ids[i])
-        if i <= at:
-            bits |= one
-        else:
-            bits &= ~one
-    return best, np.int64(bits), big_left, bG, bH, bC
+        b = np.int64(occ[i])
+        GL, HL, CL = h[b, 0], h[b, 1], h[b, 2]
+        if CL >= min_leaf and C - CL >= min_leaf and HL >= mcw and H - HL >= mcw:
+            gain = _bounded_gain(GL, HL, G - GL, H - HL, lam, lo, hi, 0)
+            if gain > best:
+                best, at, bG, bH, bC = gain, b, GL, HL, CL
+        if CL >= CAT_RARE:                             # insertion sort, stable
+            k = GL / (HL + CAT_SMOOTH)
+            j = u - 1
+            while j >= 0 and key[j] > k:
+                key[j + 1], ids[j + 1] = key[j], ids[j]
+                j -= 1
+            key[j + 1], ids[j + 1] = k, b
+            u += 1
+    for w in range(2 if u > 2 else 0):                 # from the low end, from the high end
+        GL = HL = CL = since = 0.0
+        for i in range(u):
+            b = ids[i] if w == 0 else ids[u - 1 - i]
+            GL += h[b, 0]
+            HL += h[b, 1]
+            CL += h[b, 2]
+            since += h[b, 2]
+            if CL < min_leaf or HL < mcw or H - HL < mcw or since < CAT_GROUP:
+                continue
+            if C - CL < min_leaf:
+                break
+            since = 0.0
+            gain = _bounded_gain(GL, HL, G - GL, H - HL, lam + CAT_L2, lo, hi, 0)
+            if gain > best:
+                best, at, way, bG, bH, bC = gain, i, w + 1, GL, HL, CL
+    big_left = bC > C - bC                             # categories without rows here follow the larger child
+    for k in range(4):
+        bits[k] = -1 if big_left else 0
+    for i in range(m):
+        b = np.int64(occ[i])
+        bits[b >> 6] &= ~(np.int64(1) << (b & 63))
+    for i in range(u if way > 0 else 0):
+        if (i <= at) if way == 1 else (i >= u - 1 - at):
+            bits[ids[i] >> 6] |= np.int64(1) << (ids[i] & 63)
+    if way == 0 and at >= 0:
+        bits[at >> 6] |= np.int64(1) << (at & 63)
+    return best, big_left, way > 0, bG, bH, bC
 
 
 @njit(**INNER)
@@ -282,8 +300,9 @@ def _column(c, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job):
         u, O, m = (h, L, m) if w == 0 else (q, P, z)
         G, H, C, lo, hi = stat[w, 0], stat[w, 1], stat[w, 2], stat[w, 3], stat[w, 4]
         missing = u[nb, 2] > 0.0
-        if info[c, 3] != 0:
-            gain, t, left, gl, hl, cl = _scan_category(u, O, m, G, H, C, lam, mcw, min_leaf, stat[2, 3], stat[2, 4], lo, hi)
+        if info[c, 3] != 0:                            # left: bit 0 = side of unknown categories, bit 1 = with penalty
+            gain, big, extra, gl, hl, cl = _scan_category(u, O, m, G, H, C, lam, mcw, min_leaf, lo, hi, T[c, w])
+            side = (1.0 if big else 0.0) + (2.0 if extra else 0.0)
         else:
             if missing or job[7] != 0:
                 gain, at, left, gl, hl, cl = _scan_full(u, O, m, nb, G, H, C, lam, mcw, min_leaf, lo, hi, info[c, 4])
@@ -294,44 +313,37 @@ def _column(c, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job):
                 continue
             if not missing:                            # nothing to learn here: a missing value follows the larger child
                 left = cl > C - cl
-            t = np.int64(O[at])
-            if job[8] != 0 and at + 1 < m:             # empty bins between the two sides: cut in their middle
-                t = (t + np.int64(O[at + 1]) - 1) // 2
-        R[c, w, 0], R[c, w, 1], R[c, w, 2], R[c, w, 3], R[c, w, 4] = gain, 1.0 if left else 0.0, gl, hl, cl
-        T[c, w] = t
+            T[c, w, 0], side = np.int64(O[at]), 1.0 if left else 0.0
+        R[c, w, 0], R[c, w, 1], R[c, w, 2], R[c, w, 3], R[c, w, 4] = gain, side, gl, hl, cl
 
 
 @njit(**INNER)
-def _goes_left(code, thr, nb, ml, cat):
-    if cat:
-        return ((np.uint64(thr) >> np.uint64(code)) & np.uint64(1)) != np.uint64(0)
+def _goes_left(code, node, nb, cat):
+    """node = one line of ti."""
+    if cat != 0:
+        c = np.int64(code)
+        return (node[1 if c < 64 else 3 + (c >> 6)] >> (c & 63)) & 1 == 1
     if code == nb:
-        return ml
-    return code <= thr
+        return node[3] == 1
+    return code <= node[1]
 
 
 @njit(**INNER)
-def _divide(x, src, a, e, thr, nb, ml, cat, left, right, l, r):
-    """Stable: left[l..] and right[r..] get the row numbers of both sides in their old order."""
-    if cat:
-        bits = np.uint64(thr)
-        for k in range(a, e):
-            i = src[k]
-            go = np.int64((bits >> np.uint64(x[i])) & np.uint64(1))
-            left[l] = i
-            right[r] = i
-            l += go
-            r += 1 - go
-    else:
-        miss = nb if ml else -1
-        for k in range(a, e):
-            i = src[k]
-            v = np.int64(x[i])
+def _divide(x, src, a, e, rule, nb, ml, cat, left, right, l, r):
+    """Stable: left[l..] and right[r..] get the row numbers of both sides in their old order.
+    rule = threshold, or the set of categories that go left."""
+    thr, miss = rule[0], nb if ml else -1
+    for k in range(a, e):
+        i = src[k]
+        v = np.int64(x[i])
+        if cat:
+            go = (rule[v >> 6] >> (v & 63)) & 1
+        else:
             go = np.int64(v <= thr) | np.int64(v == miss)
-            left[l] = i
-            right[r] = i
-            l += go
-            r += 1 - go
+        left[l] = i
+        right[r] = i
+        l += go
+        r += 1 - go
     return l
 
 
@@ -347,7 +359,7 @@ def _block(c, XT, idx, job, gh, GH, buf):
             gh[k - job[1], 0] = GH[i, 0]
             gh[k - job[1], 1] = GH[i, 1]
     elif op == 2:                                      # divide one block of rows
-        job[n] = _divide(XT[job[3]], idx, a, e, job[4], job[5], job[6] != 0, job[7] != 0, buf[0], buf[1], a, a) - a
+        job[n] = _divide(XT[job[3]], idx, a, e, job[9:13], job[5], job[6] != 0, job[7] != 0, buf[0], buf[1], a, a) - a
         job[n + 1] = e - a - job[n]
     else:                                              # move the two parts of the block to their places
         for k in range(job[n]):
@@ -386,7 +398,9 @@ def _keep_best(q, w, node, depth, order, slot, stat, bounded, R, T, ci, cf, ct):
     if bounded:
         z = min(max(z, stat[w, 3]), stat[w, 4])
     ci[q, 0], ci[q, 1], ci[q, 2], ci[q, 3], ci[q, 4], ci[q, 5] = node, depth, order, slot, at, np.int64(R[at, w, 1])
-    cf[q, 0], ct[q] = best + 2.0 * G * z + H * z * z, T[at, w]
+    cf[q, 0] = best + 2.0 * G * z + H * z * z
+    for k in range(4):
+        ct[q, k] = T[at, w, k]
     cf[q, 1], cf[q, 2], cf[q, 3] = G, stat[w, 1], stat[w, 2]
     cf[q, 4], cf[q, 5], cf[q, 6] = R[at, w, 2], R[at, w, 3], R[at, w, 4]
     return True
@@ -409,7 +423,7 @@ def _take_slot(used, ci, cf):
 
 
 @njit(**FAST)
-def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cfg, mid, hist, occ, buf, gh, par):
+def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, min_leaf, mcw, lam, gamma, level, hist, occ, buf, gh, par):
     """
     level = False: always split the leaf with the largest gain, at most max_leaves leaves.
     level = True : split every node down to max_depth (nearest to the root first), then cut back splits with gain <= gamma.
@@ -418,24 +432,24 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cf
     idx    rows of this tree; reordered here: node v owns idx[first row:last row]
     info   one line per column: column, first bin, number of bins, is a category, monotone direction
     groups interaction limits, one line per group of columns that may work together
-    cfg    lambda, min_child_weight, min_samples_leaf, cat_smooth, cat_l2
+    min_leaf, mcw, lam, gamma: min_samples_leaf, min_child_weight, reg_lambda, gamma
     hist, occ, buf, gh: working memory
 
-    Returns ti = (feature, threshold, left child, missing goes left, first row, last row)
+    Returns ti = (feature, threshold, left child, missing goes left, 3 more words of the set of categories, first row, last row)
         and tf = (value, gain, rows, lower limit, upper limit) of every node, and the depth of the tree.
     par is None or True: with None the parallel code is not even compiled, so small data start faster.
     """
     n, m, p = len(idx), len(info), XT.shape[0]
-    lam, mcw, min_leaf = cfg[0], cfg[1], max(cfg[2], 1.0)
+    min_leaf = max(min_leaf, 1.0)
     full = 2.0 ** min(max_depth, 40)
     top_leaves = min(float(max_leaves), full, n // min_leaf + 1.0)
-    ti = np.full((int(2 * top_leaves + 1), 6), -1, dtype=np.int64)
+    ti = np.full((int(2 * top_leaves + 1), 9), -1, dtype=np.int64)
     tf = np.zeros((int(2 * top_leaves + 1), 5))
     depth_first = level and max_leaves >= full         # the order does not matter then, and few histograms stay open
     Q = int(min(top_leaves, max_depth + 1.0) if depth_first else top_leaves) + 2
     ci = np.full((Q, 6), -1, dtype=np.int64)           # open leaves: node, depth, order, histogram, column, missing left
     cf = np.zeros((Q, 7))                              # gain; G, H, rows of the leaf; G, H, rows of its left child
-    ct = np.zeros(Q, dtype=np.int64)                   # threshold
+    ct = np.zeros((Q, 4), dtype=np.int64)              # threshold or set of categories
     used = np.zeros(hist.shape[0], dtype=np.bool_)
     ng = len(groups)
     alive = np.ones((Q, max(ng, 1)), dtype=np.bool_)
@@ -443,10 +457,10 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cf
     bounded = False
     for c in range(m):
         bounded = bounded or info[c, 4] != 0
-    R, T = np.zeros((m, 2, 5)), np.zeros((m, 2), dtype=np.int64)
+    R, T = np.zeros((m, 2, 5)), np.zeros((m, 2, 4), dtype=np.int64)
     stat, allowed = np.zeros((3, 5)), np.ones(p, dtype=np.bool_)
     job = np.zeros(16 + 4 * (n // CHUNK + 1), dtype=np.int64)
-    stat[2, 0], stat[2, 1], stat[2, 2], stat[2, 3], stat[2, 4] = lam, mcw, min_leaf, cfg[3], cfg[4]
+    stat[2, 0], stat[2, 1], stat[2, 2] = lam, mcw, min_leaf
 
     G = H = 0.0
     for k in range(n):
@@ -454,7 +468,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cf
         gh[k, 0], gh[k, 1] = GH[i, 0], GH[i, 1]
         G += gh[k, 0]
         H += gh[k, 1]
-    ti[0, 4], ti[0, 5] = 0, n
+    ti[0, 7], ti[0, 8] = 0, n
     tf[0, 0], tf[0, 2], tf[0, 3], tf[0, 4] = -G / (H + lam), n, -np.inf, np.inf
     nodes, leaves, order, d, s, e, small, large, node0, node1 = 1, 1, 0, 0, 0, n, 0, -1, 0, -1
     deepest = 0
@@ -465,7 +479,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cf
     while leaves < max_leaves:
         # ── histograms and best splits of the new leaves: w = 0 the smaller one, w = 1 the larger one ──
         if last > first:
-            job[1], job[2], job[3], job[4], job[5], job[6], job[7], job[8] = s, e, small, large, first, last, bounded, mid
+            job[1], job[2], job[3], job[4], job[5], job[6], job[7] = s, e, small, large, first, last, bounded
             if par is not None and (e - s + 800) * m > PAR_WORK:
                 _parallel(0, s, e, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job, GH, buf)
             else:
@@ -495,14 +509,16 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cf
             break
         v, d = ci[q, 0], ci[q, 1] + 1
         deepest = max(deepest, d)
-        c, thr, ml, large = ci[q, 4], ct[q], ci[q, 5], ci[q, 3]
+        c, rule, ml, large = ci[q, 4], ct[q], ci[q, 5], ci[q, 3]
         j, nb, cat, sign = info[c, 0], info[c, 2], info[c, 3], info[c, 4]
-        s, e = ti[v, 4], ti[v, 5]
+        s, e = ti[v, 7], ti[v, 8]
         ci[q, 0] = -1
         # ── divide its rows ──
         middle = s
         if par is not None and e - s > 8 * CHUNK:
-            job[3], job[4], job[5], job[6], job[7] = j, thr, nb, ml, cat
+            job[3], job[5], job[6], job[7] = j, nb, ml & 1, cat
+            for k in range(4):
+                job[9 + k] = rule[k]
             _parallel(2, s, e, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job, GH, buf)
             for w in range(2):
                 for k in range(16, 16 + 4 * ((e - s + CHUNK - 1) // CHUNK), 4):
@@ -511,19 +527,21 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cf
             middle = job[19]
             _parallel(3, s, e, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job, GH, buf)
         else:
-            middle = _divide(XT[j], idx, s, e, thr, nb, ml != 0, cat != 0, idx, buf[1], s, 0)
+            middle = _divide(XT[j], idx, s, e, rule, nb, ml & 1 == 1, cat != 0, idx, buf[1], s, 0)
             for k in range(e - middle):
                 idx[middle + k] = buf[1, k]
         # ── the two children ──
         a, b = nodes, nodes + 1
         nodes += 2
         leaves += 1
-        ti[v, 0], ti[v, 1], ti[v, 2], ti[v, 3], tf[v, 1] = j, thr, a, ml, cf[q, 0]
-        ti[a, 4], ti[a, 5], ti[b, 4], ti[b, 5] = s, middle, middle, e
+        ti[v, 0], ti[v, 1], ti[v, 2], ti[v, 3], tf[v, 1] = j, rule[0], a, ml & 1, cf[q, 0]
+        for k in range(1, 4):
+            ti[v, 3 + k] = rule[k]
+        ti[a, 7], ti[a, 8], ti[b, 7], ti[b, 8] = s, middle, middle, e
         GL, HL, CL = cf[q, 4], cf[q, 5], cf[q, 6]
         GR, HR, CR = cf[q, 1] - GL, cf[q, 2] - HL, cf[q, 3] - CL
         lo, hi = tf[v, 3], tf[v, 4]
-        L2 = lam + cfg[4] if cat != 0 else lam
+        L2 = lam + CAT_L2 if ml > 1 else lam
         wl = min(max(-GL / (HL + L2), lo), hi)
         wr = min(max(-GR / (HR + L2), lo), hi)
         tf[a, 0], tf[a, 2], tf[a, 3], tf[a, 4] = wl, CL, lo, hi
@@ -558,7 +576,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, gamma, level, cf
         if large < 0:                                  # the parent's histogram was given away: count it again first
             large, u = _take_slot(used, ci, cf), v
         while True:
-            s, e = ti[u, 4], ti[u, 5]
+            s, e = ti[u, 7], ti[u, 8]
             if par is not None and e - s > 8 * CHUNK:
                 _parallel(1, s, e, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job, GH, buf)
             else:
@@ -597,7 +615,7 @@ def _median(v, w):
 def median_leaves(ti, tf, idx, gap, weight):
     """Absolute error: the best value of a leaf is the median of its errors, not the mean of their signs."""
     for v in range(len(ti)):
-        rows = idx[ti[v, 4]:ti[v, 5]]
+        rows = idx[ti[v, 7]:ti[v, 8]]
         if len(rows):
             z = _median(gap[rows], weight[rows] if len(weight) else weight)
             tf[v, 0] = min(max(z, tf[v, 3]), tf[v, 4])
@@ -618,7 +636,7 @@ def add_leaves(ti, tf, idx, F, k, lr):
             top += 2
         else:
             z = lr * tf[v, 0]
-            for i in range(ti[v, 4], ti[v, 5]):
+            for i in range(ti[v, 7], ti[v, 8]):
                 F[idx[i], k] += z
 
 
@@ -628,7 +646,7 @@ def _add_block(XT, rows, a, b, ti, tf, nb, is_cat, F, k, lr):
         r, v = rows[i], 0
         while ti[v, 0] >= 0:
             j = ti[v, 0]
-            v = ti[v, 2] + (0 if _goes_left(XT[j, r], ti[v, 1], nb[j], ti[v, 3] != 0, is_cat[j]) else 1)
+            v = ti[v, 2] + (0 if _goes_left(XT[j, r], ti[v], nb[j], is_cat[j]) else 1)
         F[r, k] += lr * tf[v, 0]
 
 
@@ -828,7 +846,8 @@ def _score_block(X, a, b, feat, thr, bits, kind, left, val, off, depth, cls, F, 
                     v = np.uint32(node[i])
                     x = X[a + i, np.uint32(feat[v])]
                     if kind[v] == 2:
-                        go = 0 if (bits[v] >> np.uint64(x)) & np.uint64(1) else 1
+                        c = np.int64(x)
+                        go = 1 - ((bits[v, c >> 6] >> (c & 63)) & 1)
                     else:
                         go = 0 if (x <= thr[v]) | ((x != x) & (kind[v] == 1)) else 1
                     node[i] = left[v] + go
@@ -869,7 +888,8 @@ def path_contributions(X, feat, thr, bits, kind, left, val, off, depth, cls, out
             while left[v] != v:
                 x = X[i, feat[v]]
                 if kind[v] == 2:
-                    go = 0 if (bits[v] >> np.uint64(x)) & np.uint64(1) else 1
+                    c = np.int64(x)
+                    go = 1 - ((bits[v, c >> 6] >> (c & 63)) & 1)
                 else:
                     go = 0 if (x <= thr[v]) | ((x != x) & (kind[v] == 1)) else 1
                 u = np.int64(left[v] + go)

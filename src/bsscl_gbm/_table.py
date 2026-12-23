@@ -8,7 +8,7 @@ import numpy as np
 
 from . import _engine as E
 
-TOP_CATEGORIES = 63           # code 63 = all other categories
+TOP_CATEGORIES = 254          # the most frequent categories get a code of their own
 CUT_ROWS = 200_000            # bins are found on at most this many rows
 BLOCK = 65_536                # rows that are converted at once
 
@@ -127,7 +127,8 @@ class Table:
         return _numbers(a if rows is None else a[rows], self.title(j))
 
     def learn_categories(self, columns):
-        """Code 0 = most frequent category ... 62; a missing value counts as a category of its own; 63 = all others."""
+        """Code 0 = most frequent category, 1 = the next one, ... A missing value counts as a category of its own.
+        The last code stands for all others."""
         for j in columns:
             a = self.raw(j)
             gone = _missing(a)
@@ -168,8 +169,8 @@ def _plain(v):
 
 
 def encode(a, codes):
-    """Codes 0 .. 63 of one column of categories."""
-    out = np.full(len(a), float(TOP_CATEGORIES))
+    """Codes of one column of categories; len(codes) = all others."""
+    out = np.full(len(a), float(len(codes)))
     known = [v for v in codes if v is not None]
     if a.dtype.kind in "fiub" and all(isinstance(v, (int, float, bool)) for v in known):
         order = np.array(sorted(known), dtype=np.float64)
@@ -184,10 +185,10 @@ def encode(a, codes):
     for i, v in enumerate(a):
         if not gone[i]:
             try:
-                out[i] = codes.get(_plain(v), TOP_CATEGORIES)
+                out[i] = codes.get(_plain(v), len(codes))
             except TypeError:
                 pass
-    out[gone] = codes.get(None, TOP_CATEGORIES)
+    out[gone] = codes.get(None, len(codes))
     return out
 
 
@@ -213,14 +214,14 @@ def find_cuts(x, max_bins, weight=None):
 
 
 def make_bins(table, max_bins, rng, weight=None):
-    """(cuts, number of bins) of all columns; categories have 64 fixed bins."""
+    """(cuts, number of bins) of all columns; categories have one bin each and one for all others."""
     rows = None
     if table.n > CUT_ROWS:
         rows = np.sort(rng.choice(table.n, CUT_ROWS, replace=False, shuffle=False))
     cuts = []
     for j in range(table.p):
         if j in table.cats:
-            cuts.append(np.arange(0.5, E.CAT_BINS - 1))
+            cuts.append(np.arange(0.5, len(table.cats[j])))
             continue
         x = table.column(j, rows)
         w = None if weight is None else (weight if rows is None else weight[rows])[~np.isnan(x)]

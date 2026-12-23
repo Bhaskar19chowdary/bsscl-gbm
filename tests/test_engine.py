@@ -8,8 +8,8 @@ from bsscl_gbm import _engine as E
 
 def problem(seed, n=160, p=6, missing=0.0, cats=(), mono=None, classes_like=True):
     r = np.random.default_rng(seed)
-    nb = np.array([64 if j in cats else r.integers(2, 40) for j in range(p)])
-    XT = np.array([r.integers(0, nb[j] if j not in cats else 12, n) for j in range(p)]).astype(np.uint8)
+    nb = np.array([90 if j in cats else r.integers(2, 40) for j in range(p)])
+    XT = np.array([r.integers(0, nb[j], n) if j not in cats else r.choice(90, 12, replace=False)[r.integers(0, 12, n)] for j in range(p)]).astype(np.uint8)
     for j in range(p):
         if j not in cats:
             XT[j, r.random(n) < missing] = nb[j]
@@ -28,9 +28,8 @@ def grow(XT, GH, info, rows=None, groups=None, leaves=31, depth=6, gamma=0.0, le
     p, n = XT.shape
     idx = np.arange(n, dtype=np.int32) if rows is None else rows.astype(np.int32)
     total = int((info[:, 2] + 1).sum())
-    cfg = np.array([lam, mcw, min_leaf, 10.0, 10.0])
     groups = np.zeros((0, p), bool) if groups is None else groups
-    ti, tf, _ = E.grow_tree(XT, GH, idx, info, groups, leaves, depth, gamma, level, cfg, False, np.empty((slots, total, 3)),
+    ti, tf, _ = E.grow_tree(XT, GH, idx, info, groups, leaves, depth, float(min_leaf), mcw, lam, gamma, level, np.empty((slots, total, 3)),
                          np.empty((slots, total), np.uint16), np.empty((2, n), np.int32), np.empty((n, 2)), par)
     return ti, tf, idx
 
@@ -50,14 +49,21 @@ def all_splits(XT, GH, info, rows, lo, hi, allowed, lam, mcw, min_leaf):
         x = XT[j, rows].astype(int)
         if cat:
             codes = np.unique(x)
-            key = [GH[rows[x == c], 0].sum() / (GH[rows[x == c], 1].sum() + 10.0) for c in codes]
-            order = codes[np.argsort(key, kind="stable")]
-            sides = [np.isin(x, order[:k]) for k in range(1, len(order))]
-            extra = 10.0
+            sides = [(x == c, 0.0) for c in codes]                               # one against the others
+            big = np.array([c for c in codes if (x == c).sum() >= 10])           # groups, sorted by mean gradient
+            key = [GH[rows[x == c], 0].sum() / (GH[rows[x == c], 1].sum() + 10.0) for c in big]
+            order = big[np.argsort(key, kind="stable")]
+            for o in (order, order[::-1]):
+                since = 0
+                for k in range(1, len(o) + 1) if len(o) > 2 else ():
+                    left = np.isin(x, o[:k])
+                    since += (x == o[k - 1]).sum()
+                    if left.sum() >= min_leaf and GH[rows[left], 1].sum() >= mcw and since >= 100:
+                        sides.append((left, 10.0))
+                        since = 0
         else:
-            sides = [(x <= t) for t in np.unique(x[x < nb])] + [(x <= t) | (x == nb) for t in np.unique(x[x < nb])]
-            extra = 0.0
-        for left in sides:
+            sides = [((x <= t) | (m & (x == nb)), 0.0) for t in np.unique(x[x < nb]) for m in (False, True)]
+        for left, extra in sides:
             a, b = GH[rows[left]].sum(0), GH[rows[~left]].sum(0)
             if min(left.sum(), (~left).sum()) < min_leaf or min(a[1], b[1]) < mcw:
                 continue
@@ -75,7 +81,7 @@ def check(XT, GH, info, ti, tf, idx, groups=None, depth=6, leaves=31, gamma=0.0,
     n_leaves, last = 0, np.inf
     while todo:
         v, d, lo, hi, path = todo.pop()
-        rows = np.sort(idx[ti[v, 4]:ti[v, 5]])
+        rows = np.sort(idx[ti[v, 7]:ti[v, 8]])
         assert len(rows) == tf[v, 2] >= (min_leaf if v else 0)
         G, H = GH[rows].sum(0)
         allowed = np.ones(p, bool)
@@ -95,14 +101,16 @@ def check(XT, GH, info, ti, tf, idx, groups=None, depth=6, leaves=31, gamma=0.0,
         assert tf[v, 1] == pytest.approx(possible, rel=1e-9, abs=1e-9)           # the best split, and its gain is right
         x = XT[j, rows].astype(int)
         if cat[j]:
-            left = ((np.uint64(ti[v, 1]) >> x.astype(np.uint64)) & np.uint64(1)) == 1
+            words = ti[v, [1, 4, 5, 6]].astype(np.uint64)
+            left = ((words[x // 64] >> (x % 64).astype(np.uint64)) & np.uint64(1)) == 1
         else:
             left = (x <= ti[v, 1]) & (x < nbs[j]) | ((x == nbs[j]) & (ti[v, 3] == 1))
         a = ti[v, 2]
-        assert np.array_equal(rows[left], np.sort(idx[ti[a, 4]:ti[a, 5]]))
-        assert np.array_equal(rows[~left], np.sort(idx[ti[a + 1, 4]:ti[a + 1, 5]]))
-        extra = 10.0 if cat[j] else 0.0
-        w = [np.clip(-GH[q, 0].sum() / (GH[q, 1].sum() + lam + extra), lo, hi) for q in (rows[left], rows[~left])]
+        assert np.array_equal(rows[left], np.sort(idx[ti[a, 7]:ti[a, 8]]))
+        assert np.array_equal(rows[~left], np.sort(idx[ti[a + 1, 7]:ti[a + 1, 8]]))
+        w = [np.clip(-GH[q, 0].sum() / (GH[q, 1].sum() + lam), lo, hi) for q in (rows[left], rows[~left])]
+        if cat[j] and tf[a, 0] != pytest.approx(w[0], rel=1e-9):                 # a group of categories has the extra penalty
+            w = [np.clip(-GH[q, 0].sum() / (GH[q, 1].sum() + lam + 10.0), lo, hi) for q in (rows[left], rows[~left])]
         assert tf[a:a + 2, 0] == pytest.approx(w, rel=1e-9, abs=1e-12)
         L, R = (lo, hi), (lo, hi)
         if sign[j]:
@@ -133,7 +141,7 @@ def test_missing_values_learn_their_direction(seed):
 
 @pytest.mark.parametrize("seed", range(6))
 def test_categories(seed):
-    XT, GH, info = problem(seed, n=400, cats=(2, 3), missing=0.1, classes_like=False)
+    XT, GH, info = problem(seed, n=900, cats=(2, 3), missing=0.1, classes_like=False)
     out = grow(XT, GH, info)
     check(XT, GH, info, *out)
     assert 2 in out[0][:, 0]
@@ -161,7 +169,7 @@ def test_level_growth_gives_the_same_tree_in_both_orders(seed):
     b = grow(XT, GH, info, level=True, depth=4, leaves=10**6)                    # depth first, few histograms open
     check(XT, GH, info, *a, level=True, depth=4, leaves=16)
     check(XT, GH, info, *b, level=True, depth=4, leaves=10**6)
-    leaf = [{tuple(sorted(i[t[v, 4]:t[v, 5]])): round(f[v, 0], 12) for v in range(len(t)) if t[v, 0] < 0} for t, f, i in (a, b)]
+    leaf = [{tuple(sorted(i[t[v, 7]:t[v, 8]])): round(f[v, 0], 12) for v in range(len(t)) if t[v, 0] < 0} for t, f, i in (a, b)]
     assert leaf[0] == leaf[1]
 
 
