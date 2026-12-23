@@ -16,17 +16,40 @@ A tree is a pair of tables with one line per node (see ``grow_tree``):
     tf = value, gain, number of rows, lower limit, upper limit
 For a categorical feature the threshold and the 3 words are a set of 256 bits: bit c is 1 when category c goes left.
 """
+from time import perf_counter
+
 import numpy as np
-from numba import njit, prange
+from numba import get_num_threads, njit, prange
 
 NO_SPLIT = -1.0e300
 CAT_BINS = 255                # 254 categories + all others
 CAT_SMOOTH, CAT_L2 = 10.0, 10.0   # groups of categories: weight of the mean gradient 0 when sorting; extra lambda
 CAT_RARE, CAT_GROUP = 10, 100     # categories with fewer rows stay on the other side; rows between two tried cuts
-PAR_WORK = 60_000             # rows x columns below which one core is faster than waking the others
-FAST = dict(cache=True, nogil=True, error_model="numpy")
+PAR_WORK = 60_000             # least work for several cores: about one unit (a nanosecond) per cell of the table
+FAST = {"cache": True, "nogil": True, "error_model": "numpy"}
 INNER = dict(FAST, no_cpython_wrapper=True, no_cfunc_wrapper=True)      # never called from Python: compiles faster
 CHUNK = 4096                  # rows per block in parallel loops; fixed, so results do not depend on the number of cores
+
+
+@njit(parallel=True, **FAST)
+def _wake(spots):
+    for c in prange(len(spots)):
+        spots[c] += 1.0
+
+
+def least_work():
+    """
+    How much work a step needs before it pays to share it between the cores. Waking the others costs a few microseconds
+    on a quiet computer, about 50 with numba's simple "workqueue" threads (a Mac without OpenMP) and milliseconds when
+    another program uses the cores. So the price is measured now and then, not guessed. It never changes a result.
+    """
+    spots = np.zeros(get_num_threads())
+    _wake(spots)
+    clock = perf_counter()
+    for _ in range(5):
+        _wake(spots)
+    price = (perf_counter() - clock) / 5 * 1e9
+    return max(PAR_WORK, int(3 * price * len(spots) / max(len(spots) - 1, 1)))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -125,12 +148,12 @@ def _bin_ser(X, cuts, nb, table, low, scale, out, step):
         _bin_block(X, cuts, nb, table, low, scale, out, c * step, min(n, (c + 1) * step))
 
 
-def bin_columns(X, cuts, nb, par=False):
+def bin_columns(X, cuts, nb, par=None):
     """Codes as (features, rows), uint8 whenever no column has more than 255 bins."""
     n, p = X.shape
     out = np.empty((p, n), dtype=np.uint8 if int(nb.max()) <= 255 else np.uint16)
     grid = _cell_table(cuts, nb, 4096) if n > 10_000 else (np.zeros((p, 2), dtype=np.int32), np.zeros(p), np.zeros(p))
-    (_bin_par if par and n * p > PAR_WORK else _bin_ser)(X, cuts, nb, *grid, out, max(64, 16384 // max(p, 1)))
+    (_bin_par if par and n * p * 4 > par else _bin_ser)(X, cuts, nb, *grid, out, max(64, 16384 // max(p, 1)))
     return out
 
 
@@ -437,7 +460,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, min_leaf, mcw, l
 
     Returns ti = (feature, threshold, left child, missing goes left, 3 more words of the set of categories, first row, last row)
         and tf = (value, gain, rows, lower limit, upper limit) of every node, and the depth of the tree.
-    par is None or True: with None the parallel code is not even compiled, so small data start faster.
+    par is None or the least work for several cores. With None the parallel code is not even compiled, so small data start faster.
     """
     n, m, p = len(idx), len(info), XT.shape[0]
     min_leaf = max(min_leaf, 1.0)
@@ -469,7 +492,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, min_leaf, mcw, l
         G += gh[k, 0]
         H += gh[k, 1]
     ti[0, 7], ti[0, 8] = 0, n
-    tf[0, 0], tf[0, 2], tf[0, 3], tf[0, 4] = -G / (H + lam), n, -np.inf, np.inf
+    tf[0, 0], tf[0, 2], tf[0, 3], tf[0, 4] = -G / (H + lam) if H + lam > 0 else 0.0, n, -np.inf, np.inf
     nodes, leaves, order, d, s, e, small, large, node0, node1 = 1, 1, 0, 0, 0, n, 0, -1, 0, -1
     deepest = 0
     stat[0, 0], stat[0, 1], stat[0, 2], stat[0, 3], stat[0, 4] = G, H, n, -np.inf, np.inf
@@ -480,7 +503,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, min_leaf, mcw, l
         # ── histograms and best splits of the new leaves: w = 0 the smaller one, w = 1 the larger one ──
         if last > first:
             job[1], job[2], job[3], job[4], job[5], job[6], job[7] = s, e, small, large, first, last, bounded
-            if par is not None and (e - s + 800) * m > PAR_WORK:
+            if par is not None and (e - s + 800) * m > par:
                 _parallel(0, s, e, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job, GH, buf)
             else:
                 for c in range(m):
@@ -515,7 +538,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, min_leaf, mcw, l
         ci[q, 0] = -1
         # ── divide its rows ──
         middle = s
-        if par is not None and e - s > 8 * CHUNK:
+        if par is not None and e - s > max(8 * CHUNK, par // 3):
             job[3], job[5], job[6], job[7] = j, nb, ml & 1, cat
             for k in range(4):
                 job[9 + k] = rule[k]
@@ -577,7 +600,7 @@ def grow_tree(XT, GH, idx, info, groups, max_leaves, max_depth, min_leaf, mcw, l
             large, u = _take_slot(used, ci, cf), v
         while True:
             s, e = ti[u, 7], ti[u, 8]
-            if par is not None and e - s > 8 * CHUNK:
+            if par is not None and e - s > max(8 * CHUNK, par // 3):
                 _parallel(1, s, e, XT, idx, gh, info, hist, occ, stat, allowed, R, T, job, GH, buf)
             else:
                 for k in range(s, e):
@@ -657,9 +680,9 @@ def _add_par(XT, rows, ti, tf, nb, is_cat, F, k, lr):
         _add_block(XT, rows, c * CHUNK, min(n, (c + 1) * CHUNK), ti, tf, nb, is_cat, F, k, lr)
 
 
-def add_rows(XT, rows, ti, tf, nb, is_cat, F, k, lr, par=False):
+def add_rows(XT, rows, ti, tf, nb, is_cat, F, k, lr, par=None):
     """F += lr * tree for any rows of a binned matrix."""
-    if par and len(rows) > 4 * CHUNK:
+    if par and len(rows) > max(4 * CHUNK, par // 15):
         _add_par(XT, rows, ti, tf, nb, is_cat, F, k, lr)
     elif len(rows):
         _add_block(XT, rows, 0, len(rows), ti, tf, nb, is_cat, F, k, lr)
@@ -754,9 +777,9 @@ def _loss_ser(y, F, w, focal, GH):
     return s
 
 
-def class_loss(y, F, w, focal, GH, par=False):
+def class_loss(y, F, w, focal, GH, par=None):
     """Log loss. y holds 0 .. K-1; F has one column for two classes and K columns for K > 2 classes."""
-    return (_loss_par if par and F.size > 8 * CHUNK else _loss_ser)(y, F, w, focal, GH).sum() / len(y)
+    return (_loss_par if par and F.size > max(8 * CHUNK, par // 10) else _loss_ser)(y, F, w, focal, GH).sum() / len(y)
 
 
 @njit(**FAST)
@@ -792,39 +815,65 @@ def ndcg(y, F, start):
 
 
 @njit(**INNER)
-def _lambda_query(y, F, GH, max_rank):
+def _lambda_query(y, F, GH, top):
+    """
+    Gradients of the pairs with a row among the first ``top`` places. As in LightGBM, a pair counts less when its scores
+    already lie far apart, and queries with a large sum are damped, so that no single query rules a tree.
+    """
     n = len(y)
     o, best = np.argsort(-F), np.sort(y)[::-1]
-    ideal = 0.0
-    for i in range(n):
+    ideal, total = 0.0, 0.0
+    for i in range(min(n, top)):
         ideal += (2.0 ** best[i] - 1.0) / np.log2(i + 2.0)
     if ideal == 0.0:
         return
-    for i in range(min(n, max_rank)):
+    apart = F[o[0]] != F[o[n - 1]]
+    for i in range(min(n, top)):
         for k in range(i + 1, n):
             a, b = o[i], o[k]
             if y[a] == y[b]:
                 continue
             hi, lo = (a, b) if y[a] > y[b] else (b, a)
-            delta = (2.0 ** y[hi] - 2.0 ** y[lo]) * abs(1.0 / np.log2(i + 2.0) - 1.0 / np.log2(k + 2.0)) / ideal
-            if delta == 0.0:
-                continue
-            rho = 1.0 / (1.0 + np.exp(min(max(F[hi] - F[lo], -50.0), 50.0)))
-            z = max(delta * rho * (1.0 - rho), 1e-4)
+            z = F[hi] - F[lo]
+            delta = (2.0 ** y[hi] - 2.0 ** y[lo]) * (1.0 / np.log2(i + 2.0) - 1.0 / np.log2(k + 2.0)) / ideal
+            if apart:
+                delta /= 0.01 + abs(z)
+            rho = 1.0 / (1.0 + np.exp(min(max(z, -50.0), 50.0)))
             GH[hi, 0] -= delta * rho
             GH[lo, 0] += delta * rho
-            GH[hi, 1] += z
-            GH[lo, 1] += z
+            GH[hi, 1] += delta * rho * (1.0 - rho)
+            GH[lo, 1] += delta * rho * (1.0 - rho)
+            total += 2.0 * delta * rho
+    if total > 0.0:
+        damp = np.log2(1.0 + total) / total
+        for i in range(n):
+            GH[i, 0] *= damp
+            GH[i, 1] *= damp
 
 
-@njit(parallel=True, **FAST)
-def rank_loss(y, F, start, GH):
-    """LambdaMART gradients."""
-    GH[:] = 0.0
-    for q in prange(len(start) - 1):
+@njit(**INNER)
+def _rank_block(y, F, start, GH, u, v):
+    for q in range(u, v):
         a, b = start[q], start[q + 1]
         if b - a >= 2:
             _lambda_query(y[a:b], F[a:b, 0], GH[0, a:b], 15)
+
+
+@njit(parallel=True, **FAST)
+def _rank_par(y, F, start, GH):
+    for q in prange(len(start) - 1):
+        _rank_block(y, F, start, GH, q, q + 1)
+
+
+@njit(**FAST)
+def _rank_ser(y, F, start, GH):
+    _rank_block(y, F, start, GH, 0, len(start) - 1)
+
+
+def rank_loss(y, F, start, GH, par=None):
+    """LambdaMART gradients."""
+    GH[:] = 0.0
+    (_rank_par if par and len(y) > par // 20 else _rank_ser)(y, F, start, GH)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -877,11 +926,10 @@ def score(X, pack, F, par=False):
             _score_block(X, a, min(len(X), a + 256), *pack[:-1], F, pack[-1])
 
 
-@njit(parallel=True, **FAST)
-def path_contributions(X, feat, thr, bits, kind, left, val, off, depth, cls, out):
-    """out[class, row, column]: change of the node value along the path (Saabas); the last column gets the root values."""
-    n, p = X.shape
-    for i in prange(n):
+@njit(**INNER)
+def _path_block(X, a, b, feat, thr, bits, kind, left, val, off, depth, cls, out):
+    p = X.shape[1]
+    for i in range(a, b):
         for t in range(len(depth)):
             v, k = np.int64(off[t]), cls[t]
             out[k, i, p] += val[v]
@@ -895,3 +943,20 @@ def path_contributions(X, feat, thr, bits, kind, left, val, off, depth, cls, out
                 u = np.int64(left[v] + go)
                 out[k, i, feat[v]] += val[u] - val[v]
                 v = u
+
+
+@njit(parallel=True, **FAST)
+def _path_par(X, feat, thr, bits, kind, left, val, off, depth, cls, out):
+    n = X.shape[0]
+    for c in prange((n + 255) // 256):
+        _path_block(X, c * 256, min(n, (c + 1) * 256), feat, thr, bits, kind, left, val, off, depth, cls, out)
+
+
+@njit(**FAST)
+def _path_ser(X, feat, thr, bits, kind, left, val, off, depth, cls, out):
+    _path_block(X, 0, X.shape[0], feat, thr, bits, kind, left, val, off, depth, cls, out)
+
+
+def path_contributions(X, pack, out, par=False):
+    """out[class, row, column]: change of the node value along the path (Saabas); the last column gets the root values."""
+    (_path_par if par else _path_ser)(X, *pack, out)

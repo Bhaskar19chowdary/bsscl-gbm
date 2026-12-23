@@ -239,7 +239,7 @@ def _below(x):
     return np.where(y > x, np.nextafter(y, np.float32(-np.inf)), y).astype(np.float32)
 
 
-def to_onnx(model, path, input_name):
+def to_onnx(model, path, input_name, dtype):
     try:
         import onnx
         from onnx import TensorProto, helper
@@ -248,6 +248,10 @@ def to_onnx(model, path, input_name):
     model._blocks(np.empty((0, getattr(model, "n_features_in_", 1))))
     if model._cats:
         raise NotImplementedError("ONNX export does not support categorical columns. Turn them into numbers or one-hot columns first.")
+    dtype = np.dtype(dtype)
+    if dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise ValueError(f"dtype must be 'float32' or 'float64', got '{dtype}'")
+    double = dtype == np.float64
     classes = model._task == "classes"
     K = len(model._base)
     feat, thr, _, kind, left, val, off, _, cls, _ = model._pack
@@ -256,16 +260,23 @@ def to_onnx(model, path, input_name):
     tree = np.repeat(np.arange(len(off) - 1), np.diff(off))
     node = me - off[tree]
     child = np.where(leaf, 0, left - off[tree])
-    limit = np.where(leaf, 0.0, _below(np.where(leaf, 0.0, thr))).astype(np.float32)
+    limit = np.where(leaf, 0.0, thr)
     prefix = "class" if classes else "target"
+    kind_in = TensorProto.DOUBLE if double else TensorProto.FLOAT
+
+    def numbers(name, a):
+        """64-bit numbers have attributes of their own."""
+        a = np.asarray(a, dtype=dtype)
+        return {name + "_as_tensor": helper.make_tensor(name, kind_in, a.shape, a)} if double else {name: a.tolist()}
+
     attr = {
-        "nodes_treeids": tree.tolist(), "nodes_nodeids": node.tolist(), "nodes_featureids": feat.tolist(), "nodes_values": limit.tolist(),
+        "nodes_treeids": tree.tolist(), "nodes_nodeids": node.tolist(), "nodes_featureids": feat.tolist(),
         "nodes_modes": ["LEAF" if z else "BRANCH_LEQ" for z in leaf], "nodes_truenodeids": child.tolist(),
         "nodes_falsenodeids": np.where(leaf, 0, child + 1).tolist(), "nodes_missing_value_tracks_true": np.where(leaf, 0, kind == 1).astype(int).tolist(),
         f"{prefix}_treeids": tree[leaf].tolist(), f"{prefix}_nodeids": node[leaf].tolist(),
-        f"{prefix}_ids": cls[tree[leaf]].tolist(), f"{prefix}_weights": val[leaf].astype(np.float32).tolist(),
-        "base_values": model._base.astype(np.float32).tolist()}
-    x = helper.make_tensor_value_info(input_name, TensorProto.FLOAT, [None, model.n_features_in_])
+        f"{prefix}_ids": cls[tree[leaf]].tolist(), **numbers("nodes_values", limit if double else _below(limit)),
+        **numbers(f"{prefix}_weights", val[leaf]), **numbers("base_values", model._base)}
+    x = helper.make_tensor_value_info(input_name, kind_in, [None, model.n_features_in_])
     if classes:
         labels = model.classes_
         if len(labels) < 2:

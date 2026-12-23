@@ -17,25 +17,24 @@
   <a href="https://github.com/Bhaskar19chowdary/bsscl-gbm">
     <img src="https://img.shields.io/badge/Python-3.9%2B-blue" alt="Python Version">
   </a>
-  <a href="https://github.com/Bhaskar19chowdary/bsscl-gbm/actions">
-    <img src="https://img.shields.io/badge/Code%20Audit-Passed%20✅-brightgreen" alt="Code Audit">
-  </a>
 </p>
 
-**BSSCL-GBM** is a pure-Python implementation of Gradient Boosting Trees optimized with [Numba](https://numba.pydata.org/). It achieves superior F1-Score and probability calibration (Brier Score) compared to C++ giants like XGBoost, LightGBM, and CatBoost on severely imbalanced datasets.
+**BSSCL-GBM** is a pure-Python implementation of gradient boosting trees, compiled with [Numba](https://numba.pydata.org/). It trains classifiers, regressors and ranking models on tables, with good results at default settings and without tuning.
 
-Developed by **Bhaskar**, BSSCL-GBM introduces novel algorithmic paradigms including **Hybrid `uint8` Histogram Binning** and mathematically dampened **`balanced_sqrt` Class Weighting** (`power=0.35`) specifically engineered for highly imbalanced datasets (e.g., fraud detection, rare disease prediction).
+Developed by **Bhaskar**. Two ideas come from this project: **hybrid `uint8` binning** (the bin of a value is first guessed from its position in the range and then found by a short search) and the dampened class weight **`balanced_sqrt`** (`power=0.35`) for imbalanced data such as fraud detection.
 
 ---
 
 ## ⚡ Features
-* **Hybrid `uint8` Binning:** Packs numerical feature splits into highly optimized 8-bit integer arrays, acting as an implicit regularizer that improves generalization on large datasets.
-* **Native Missing Value Handling:** Automatically routes `NaN` values during the histogram construction phase without requiring external imputation, successfully stress-tested up to 70% data corruption.
-* **Imbalance Eradication:** Introduces the `balanced_sqrt` auto-weighting mechanism (`power=0.35`) to perfectly dampen severe class imbalances (e.g., 99.9:0.1) without over-penalizing the majority class.
-* **Noise Resistance:** Achieves the highest F1-Score on datasets with label noise (5% flip rate), outperforming XGBoost, LightGBM, and CatBoost.
-* **Numba JIT Compilation:** Achieves near C-level looping speeds while remaining a 100% pure Python package.
-* **Scikit-Learn API:** Fully compatible with standard `fit()`, `predict()`, `predict_proba()` pipelines.
-* **Zero Data Leakage:** Code audit verified — bin edges, class weights, and categorical encoding are computed strictly from training data.
+* **Classes, numbers and ranking:** two classes, many classes, squared or absolute error, and LambdaMART.
+* **Missing values:** `NaN` and `None` need no preparation. The best direction for them is learned at every split.
+* **Categories:** text or numbers, up to 254 per column, the rest together. No one-hot encoding needed.
+* **Imbalanced data:** `class_weight='balanced_sqrt'` (default), `'balanced'`, or a dict; `scale_pos_weight`; `sample_weight`.
+* **Rules:** monotone constraints that hold for every row, and interaction constraints.
+* **Fast:** compiled with Numba, uses all cores, 8-bit bins, histogram subtraction.
+* **scikit-learn:** works in `Pipeline`, `GridSearchCV` and `cross_val_score`; takes NumPy arrays, pandas tables, lists and sparse matrices. The classes pass scikit-learn's own `check_estimator`, except for the two checks that a row weight of 2 equals the same row twice.
+* **Export:** JSON files that keep every digit, ONNX, SHAP.
+* **Clear errors:** a misspelled or impossible setting is an error that lists what is allowed.
 
 ---
 
@@ -51,31 +50,27 @@ pip install bsscl-gbm
 
 ## 🚀 Quickstart
 
-BSSCL-GBM operates exactly like any standard Scikit-Learn estimator.
-
 ```python
 from sklearn.datasets import load_breast_cancer
 from sklearn.model_selection import train_test_split
-from bsscl_gbm import HybridHistGBMNumbaV1_0_1
+from bsscl_gbm import BSSCLClassifier
 
-# Load Data
 X, y = load_breast_cancer(return_X_y=True)
 X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
 
-# Initialize and Train
-model = HybridHistGBMNumbaV1_0_1(n_estimators=100, max_depth=6)
-model.fit(X_train, y_train)
-
-# Predict
-preds = model.predict(X_test)
+model = BSSCLClassifier(random_state=0).fit(X_train, y_train)
+print(model.score(X_test, y_test))
 probs = model.predict_proba(X_test)
 ```
 
-For highly imbalanced data (e.g., 99:1 split), simply enable the proprietary dampening mechanism:
+| Class | For |
+| :--- | :--- |
+| `BSSCLClassifier` | classes |
+| `BSSCLRegressor` | numbers |
+| `BSSCLRanker` | ranking |
+| `HybridHistGBMNumbaV1_0_1` | the name used since version 1.0.1; finds out by itself whether `y` holds classes or numbers |
 
-```python
-model = HybridHistGBMNumbaV1_0_1(class_weight='balanced_sqrt')
-```
+More examples are in the [tutorial](docs/TUTORIAL.md).
 
 ---
 

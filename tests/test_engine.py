@@ -186,8 +186,10 @@ def test_all_cores_give_the_same_tree_as_one():
     n, p = 90_000, 5
     XT, GH, info = problem(3, n=n, p=p, missing=0.05)
     rows = np.sort(r.permutation(n)[:80_000])
-    a, b = grow(XT, GH, info, rows=rows), grow(XT, GH, info, rows=rows, par=True)
-    assert all(np.array_equal(x, y) for x, y in zip(a, b))
+    a = grow(XT, GH, info, rows=rows)
+    for least_work in (1, 10 ** 12):                                             # every step on all cores, no step on all cores
+        b = grow(XT, GH, info, rows=rows, par=least_work)
+        assert all(np.array_equal(x, y) for x, y in zip(a, b))
     check(XT, GH, info, *b)
 
 
@@ -235,3 +237,35 @@ def test_bins_have_similar_sizes():
         assert len(k) < 100 and np.all(np.diff(k) > 0) and size.sum() == 5000
         small = np.sort(size)[:-1]                                               # all but a possible bin of zeros
         assert len(size) > 60 and small.max() <= 3 * np.median(small)
+
+
+def test_ranking_gradients():
+    """LambdaMART with the 15 best places, against the formula written out in plain Python."""
+    r = np.random.default_rng(0)
+    size = [1, 2, 7, 30, 12, 40]
+    start = np.concatenate([[0], np.cumsum(size)])
+    y, F = r.integers(0, 5, sum(size)).astype(float), r.normal(size=(sum(size), 1)) * 3
+    y[start[4]:start[5]] = 2.0                                                    # a query without any difference
+    F[start[2]:start[3]] = 0.5                                                    # equal scores, as before the first tree
+    want = np.zeros((len(y), 2))
+    for a, b in zip(start[:-1], start[1:]):
+        t, s = y[a:b], F[a:b, 0]
+        place = np.empty(b - a, int)
+        place[np.argsort(-s, kind="stable")] = np.arange(b - a)
+        ideal = sum((2 ** v - 1) / np.log2(i + 2) for i, v in enumerate(sorted(t, reverse=True)[:15]))
+        g, total = np.zeros((b - a, 2)), 0.0
+        for i in range(b - a):
+            for k in range(b - a):
+                if t[i] > t[k] and min(place[i], place[k]) < 15:
+                    change = (2 ** t[i] - 2 ** t[k]) * abs(1 / np.log2(place[i] + 2) - 1 / np.log2(place[k] + 2)) / ideal
+                    if s.min() < s.max():
+                        change /= 0.01 + abs(s[i] - s[k])
+                    wrong = 1 / (1 + np.exp(s[i] - s[k]))
+                    g[i] += -change * wrong, change * wrong * (1 - wrong)
+                    g[k] += change * wrong, change * wrong * (1 - wrong)
+                    total += 2 * change * wrong
+        want[a:b] = g * np.log2(1 + total) / total if total else g
+    for least_work in (None, 1):
+        GH = np.full((1, len(y), 2), np.nan)
+        E.rank_loss(y, F, start, GH, least_work)
+        assert np.abs(GH[0] - want).max() < 1e-12

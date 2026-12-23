@@ -11,6 +11,7 @@ saving and export in ``_files.py``.
 """
 import numbers
 import os
+import threading
 import time
 import warnings
 from contextlib import contextmanager
@@ -28,6 +29,8 @@ from ._table import Table, make_bins, to_bins
 
 CLASSES = ("auto", "binary", "binary_focal", "multiclass")
 HISTOGRAM_BYTES = 128 * 2 ** 20                # working memory for the histograms of the open leaves
+ONE_AT_A_TIME = threading.Lock()               # held by the thread that uses several cores
+ONE_CORE_ONLY = False                          # True in a forked process that must not use several cores
 
 
 def auto_settings(n, p, K):
@@ -44,32 +47,49 @@ def auto_settings(n, p, K):
         rounds = max(200, min(400, n // 8))
     else:
         rounds = max(250, min(500, n // 6))
-    return dict(
-        n_estimators=rounds, max_depth=depth, learning_rate=0.08, n_bins=255, min_child_weight=1e-3, gamma=0.0,
-        subsample=0.5 if n > 1_000_000 else 0.75 if n > 20_000 else 0.8,
-        colsample_bytree=1.0 if p <= 10 else 0.6,
-        max_leaves=63 if n > 10_000 else 15 if n < 2_000 else 31)
+    return {
+        "n_estimators": rounds, "max_depth": depth, "learning_rate": 0.08, "n_bins": 255, "min_child_weight": 1e-3, "gamma": 0.0,
+        "subsample": 0.5 if n > 1_000_000 else 0.75 if n > 20_000 else 0.8,
+        "colsample_bytree": 1.0 if p <= 10 else 0.6,
+        "max_leaves": 63 if n > 10_000 else 15 if n < 2_000 else 31}
 
 
 # name: (smallest value, largest value, must be a whole number, may be None)
-RANGES = dict(
-    n_estimators=(1, np.inf, True, False), max_depth=(1, np.inf, True, True), learning_rate=(1e-300, np.inf, False, False),
-    n_bins=(2, 65_000, True, False), reg_lambda=(0, np.inf, False, False), min_samples_leaf=(1, np.inf, True, False),
-    min_child_weight=(0, np.inf, False, False), gamma=(0, np.inf, False, False), subsample=(1e-300, 1, False, False),
-    colsample_bytree=(1e-300, 1, False, False), max_leaves=(2, np.inf, True, False), focal_gamma=(0, np.inf, False, False),
-    top_rate=(0, 1, False, False), other_rate=(0, 1, False, False), dart_rate=(0, 0.999, False, False),
-    early_stopping_rounds=(1, np.inf, True, True), scale_pos_weight=(1e-300, np.inf, False, True), n_jobs=(-np.inf, np.inf, True, True))
-CHOICES = dict(
-    grow_policy=("leaf", "level", "depth"), binning_strategy=("auto", "standard", "hybrid"), loss=("mse", "mae"),
-    device=("cpu", "cuda"), sampling_method=("uniform", "goss"), boosting_type=("gbdt", "dart"),
-    objective=(*CLASSES, "regression", "lambdarank"))
+RANGES = {
+    "n_estimators": (1, np.inf, True, False), "max_depth": (1, np.inf, True, True), "learning_rate": (1e-300, np.inf, False, False),
+    "n_bins": (2, 65_000, True, False), "reg_lambda": (0, np.inf, False, False), "min_samples_leaf": (1, np.inf, True, False),
+    "min_child_weight": (0, np.inf, False, False), "gamma": (0, np.inf, False, False), "subsample": (1e-300, 1, False, False),
+    "colsample_bytree": (1e-300, 1, False, False), "max_leaves": (2, np.inf, True, False), "focal_gamma": (0, np.inf, False, False),
+    "top_rate": (0, 1, False, False), "other_rate": (0, 1, False, False), "dart_rate": (0, 0.999, False, False),
+    "early_stopping_rounds": (1, np.inf, True, True), "scale_pos_weight": (1e-300, np.inf, False, True), "n_jobs": (-np.inf, np.inf, True, True)}
+CHOICES = {
+    "grow_policy": ("leaf", "level", "depth"), "binning_strategy": ("auto", "standard", "hybrid"), "loss": ("mse", "mae"),
+    "device": ("cpu", "cuda"), "sampling_method": ("uniform", "goss"), "boosting_type": ("gbdt", "dart"),
+    "objective": (*CLASSES, "regression", "lambdarank")}
 AUTO = ("n_estimators", "max_depth", "learning_rate", "n_bins", "min_child_weight", "gamma", "subsample", "colsample_bytree", "max_leaves")
+
+
+def _after_fork():
+    """GNU OpenMP stops a forked process that starts its threads again after the parent has used them."""
+    global ONE_CORE_ONLY
+    try:
+        ONE_CORE_ONLY = numba.threading_layer() == "omp"
+    except ValueError:                         # the parent has not used several cores yet
+        pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 @contextmanager
 def cores(n_jobs, big):
-    """Yields True when the work is big enough for several cores and several may be used."""
-    if not big or n_jobs == 1:
+    """
+    Yields True when the work is big enough for several cores and several may be used. When a second Python thread trains
+    or predicts at the same time it gets one core: the threads would only disturb each other, and some of numba's
+    threading layers stop the whole program then. The number of cores never changes a result.
+    """
+    if not big or n_jobs == 1 or ONE_CORE_ONLY:
         yield False
         return
     before = numba.get_num_threads()
@@ -78,14 +98,15 @@ def cores(n_jobs, big):
     else:
         want = n_jobs if n_jobs > 0 else (os.cpu_count() or 1) + 1 + n_jobs
         want = max(1, min(want, numba.config.NUMBA_NUM_THREADS))
-    if want == 1:
+    if want == 1 or not ONE_AT_A_TIME.acquire(blocking=False):
         yield False
         return
-    numba.set_num_threads(want)
     try:
+        numba.set_num_threads(want)
         yield True
     finally:
         numba.set_num_threads(before)
+        ONE_AT_A_TIME.release()
 
 
 def looks_like_numbers(y):
@@ -156,7 +177,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         1 = the prediction may only rise with this column, -1 = only fall, 0 = free. One entry per column, or
         {column: direction}.
     categorical_features : list or None
-        Columns (positions or names) that hold categories: text or numbers. The 63 most frequent ones are used one by
+        Columns (positions or names) that hold categories: text or numbers. The 254 most frequent ones are used one by
         one, all others together. Pandas columns of type 'category' are found without being listed.
     early_stopping_rounds : int or None
         Stop when the loss on ``eval_set`` has not improved for this many rounds, and keep the best round.
@@ -183,7 +204,8 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
     interaction_constraints : list of lists or None
         Columns may only work together in one branch when they share a group. Columns in no group work alone.
     n_jobs : int or None
-        Number of cores; None = all, -1 = all, -2 = all but one.
+        Number of cores; None = all, -1 = all, -2 = all but one. It never changes a result. Small steps, a second thread
+        that trains at the same time and forked processes use one core.
 
     Attributes
     ----------
@@ -298,7 +320,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         if self.sampling_method == "goss" and not 0 < self.top_rate + self.other_rate <= 1:
             raise ValueError("top_rate + other_rate must be above 0 and at most 1")
         if self.device == "cuda":
-            warnings.warn("CUDA is not available. Training runs on the processor (device='cpu').", stacklevel=3)
+            warnings.warn("CUDA is not available any more: it was slower than one processor. Training runs with device='cpu'.", stacklevel=3)
 
     def _check_target(self, y, n):
         """y as a clean one-dimensional array."""
@@ -500,19 +522,20 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         self._base = self._start_value(task, y, w, K, own)
 
         with cores(self.n_jobs, n * p > E.PAR_WORK) as par:
+            work = E.least_work() if par else None
             heavier = None
             if self.scale_pos_weight is not None:
                 heavier = np.where(y == 1, float(self.scale_pos_weight), 1.0)
             self._cuts, self._nb = make_bins(table, int(params["n_bins"]), rng, heavier)
-            XT = to_bins(table, self._cuts, self._nb, par)
+            XT = to_bins(table, self._cuts, self._nb, work)
             if val is not None:
-                val = to_bins(val[0], self._cuts, self._nb, par), val[1], val[2]
+                val = to_bins(val[0], self._cuts, self._nb, work), val[1], val[2]
             self.times_["binning"] = (time.perf_counter() - clock) * 1000
             clock = time.perf_counter()
             if self.verbose:
                 self._say_start(n, params, leaves)
             if K != 1:                          # nothing to learn from a single class
-                self._boost(XT, y, w, given, start, val, own, mono, groups, params, depth, leaves, level, rng, par)
+                self._boost(XT, y, w, given, start, val, own, mono, groups, params, depth, leaves, level, rng, work)
         self.times_["training"] = (time.perf_counter() - clock) * 1000
         self._finish()
         if self.verbose:
@@ -553,8 +576,8 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
             return np.array([np.log(p / (1 - p))])
         return np.zeros(K)
 
-    def _boost(self, XT, y, w, given, start, val, own, mono, groups, params, depth, leaves, level, rng, par):
-        """The boosting rounds."""
+    def _boost(self, XT, y, w, given, start, val, own, mono, groups, params, depth, leaves, level, rng, work):
+        """The boosting rounds. work = least work that is worth several cores, None for one core."""
         task, K, (p, n) = self._task, len(self._base), XT.shape
         nb, is_cat = self._nb, np.array([j in self._cats for j in range(p)], dtype=np.int64)
         lr, rounds = float(params["learning_rate"]), int(params["n_estimators"])
@@ -579,7 +602,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
             VT, vy, vstart = val
             VF, vrows = np.tile(self._base, (VT.shape[1], 1)), np.arange(VT.shape[1], dtype=np.int32)
         better, best, since = (np.greater if task == "ranking" else np.less), None, 0
-        gamma, flag = float(params["gamma"]), True if par else None
+        gamma, again = float(params["gamma"]), 0.0
         limits = float(self.min_samples_leaf), max(float(params["min_child_weight"]), 1e-10), float(self.reg_lambda), gamma
 
         def loss_of(F_, y_, start_, GH_=None):
@@ -587,16 +610,20 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
             fill = np.empty((K, len(y_), 2)) if GH_ is None else GH_
             weight = w if GH_ is not None else np.ones(len(y_))
             if task == "classes":
-                return E.class_loss(y_, F_, weight, focal, fill, par)
+                return E.class_loss(y_, F_, weight, focal, fill, work)
             if task == "numbers":
                 return E.number_loss(y_, F_, weight, self.loss == "mae", fill)
             if GH_ is not None:
-                E.rank_loss(y_, F_, start_, GH_)
+                E.rank_loss(y_, F_, start_, GH_, work)
                 if given is not None:
                     GH_ *= w[None, :, None]
             return E.ndcg(y_, F_, start_)
 
         for m in range(rounds + 1):
+            if work and time.perf_counter() > again:       # are the other cores still free? takes 3 % of the time at most
+                clock = time.perf_counter()
+                work = E.least_work()
+                again = time.perf_counter() + max(0.1, 30 * (time.perf_counter() - clock))
             # ── loss of the model so far, and gradients for the next trees ──
             dropped = []
             if dart and 0 < m < rounds:
@@ -604,7 +631,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
                 self.train_loss_history_.append(loss_of(F, y, start))
                 for i in dropped:
                     for k, scale, ti, tf, _ in self._trees[i * K:(i + 1) * K]:
-                        E.add_rows(XT, everything, ti, tf, nb, is_cat, F, k, -scale, par)
+                        E.add_rows(XT, everything, ti, tf, nb, is_cat, F, k, -scale, work)
             now = loss_of(F, y, start, GH)
             if m > 0 and not dropped:
                 self.train_loss_history_.append(now)
@@ -632,21 +659,21 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
             size = lr * keep if dropped else lr
             for k in range(K):
                 idx = chosen.copy()
-                ti, tf, deep = E.grow_tree(XT, GH[k], idx, info, groups, leaves, depth, *limits, level, hist, occ, buf, gh, flag)
+                ti, tf, deep = E.grow_tree(XT, GH[k], idx, info, groups, leaves, depth, *limits, level, hist, occ, buf, gh, work)
                 if mae:
                     E.median_leaves(ti, tf, idx, y - F[:, 0], w if given is not None else np.empty(0))
                 E.add_leaves(ti, tf, idx, F, k, size)
-                E.add_rows(XT, others, ti, tf, nb, is_cat, F, k, size, par)
+                E.add_rows(XT, others, ti, tf, nb, is_cat, F, k, size, work)
                 if val is not None:
-                    E.add_rows(VT, vrows, ti, tf, nb, is_cat, VF, k, size, par)
+                    E.add_rows(VT, vrows, ti, tf, nb, is_cat, VF, k, size, work)
                 self._trees.append((k, size, ti[:, :7 if self._cats else 4].copy(), tf[:, :3].copy(), deep))
             for i in dropped:                   # put the left-out trees back, a little smaller
                 for q in range(i * K, (i + 1) * K):
                     k, scale, ti, tf, deep = self._trees[q]
                     self._trees[q] = (k, scale * keep, ti, tf, deep)
-                    E.add_rows(XT, everything, ti, tf, nb, is_cat, F, k, scale * keep, par)
+                    E.add_rows(XT, everything, ti, tf, nb, is_cat, F, k, scale * keep, work)
                     if val is not None:
-                        E.add_rows(VT, vrows, ti, tf, nb, is_cat, VF, k, scale * (keep - 1), par)
+                        E.add_rows(VT, vrows, ti, tf, nb, is_cat, VF, k, scale * (keep - 1), work)
 
             # ── validation ──
             if val is not None:
@@ -775,8 +802,9 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         n, blocks = self._blocks(X)
         out = np.zeros((len(self._base), n, self.n_features_in_ + 1))
         out[:, :, -1] = self._base[:, None]
-        for a, B in blocks:
-            E.path_contributions(B, *self._pack[:-1], out[:, a:a + len(B)])
+        with cores(self.n_jobs, n > 512 and n * len(self._trees) > E.PAR_WORK) as par:
+            for a, B in blocks:
+                E.path_contributions(B, self._pack[:-1], out[:, a:a + len(B)], par)
         return out[0] if len(out) == 1 else list(out)
 
     def predict_batch_parallel(self, X, n_workers=4, batch_size=10000):
@@ -878,10 +906,11 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
         trained with learning_rate='auto': those files do not contain the value that was used."""
         return _files.load(cls, filepath, learning_rate)
 
-    def export_to_onnx(self, filepath, input_name="X"):
+    def export_to_onnx(self, filepath, input_name="X", dtype="float32"):
         """Export to ONNX (TreeEnsembleClassifier or TreeEnsembleRegressor) for C++, C#, Java or Rust programs.
-        The input is a float32 table; NaN is a missing value."""
-        _files.to_onnx(self, filepath, input_name)
+        NaN is a missing value. dtype is the kind of numbers the other program will send: with 'float32' the answers are
+        those of this model for the same 32-bit numbers, with 'float64' those for 64-bit numbers."""
+        _files.to_onnx(self, filepath, input_name, dtype)
         if self.verbose:
             print(f"  ONNX model written to {filepath}")
 

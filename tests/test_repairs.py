@@ -139,6 +139,21 @@ def test_onnx_gives_the_same_answers(K, missing, tmp_path):
         assert np.abs(out[0][:, 0] - m.predict(X)).max() < 1e-5
 
 
+@pytest.mark.parametrize("K,missing", [(2, 0.2), (3, 0.0), (0, 0.0)])
+def test_onnx_with_64_bit_numbers(K, missing, tmp_path):
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    X, y = classes(K=K, missing=missing) if K else values()
+    X = np.round(X, 1)                                                            # 0.1, 0.2, ... are rounded in 32 bits
+    m = (Model if K else Regressor)(random_state=0, verbose=False).fit(X, y)
+    T = np.vstack([X] + [np.nextafter(X, side) for side in (-9, 9)])              # the nearest numbers above and below as well
+    m.export_to_onnx(str(tmp_path / "m.onnx"), dtype="float64")
+    out = ort.InferenceSession(str(tmp_path / "m.onnx"), providers=["CPUExecutionProvider"]).run(None, {"X": T})
+    assert np.abs(out[-1].reshape(len(T), -1) - (m.predict_proba(T) if K else m.predict(T)[:, None])).max() < 1e-5
+    with pytest.raises(ValueError, match="dtype"):
+        m.export_to_onnx(str(tmp_path / "m.onnx"), dtype="int8")
+
+
 @pytest.mark.parametrize("K,missing", [(2, 0.0), (2, 0.2), (3, 0.2), (0, 0.0)])
 def test_shap_values_add_up(K, missing):
     shap = pytest.importorskip("shap")
