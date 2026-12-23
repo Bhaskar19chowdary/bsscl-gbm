@@ -77,8 +77,9 @@ More examples are in the [tutorial](https://github.com/Bhaskar19chowdary/bsscl-g
 ## 📊 Benchmarks (version 1.1.0)
 
 **Default settings.** Every library was trained with its own default settings on the same rows and folds (5-fold cross-validation).
-The table counts the data sets on which BSSCL-GBM was better : worse by more than 0.001. Bold = statistically clear (Wilcoxon
-signed-rank test, p < 0.05). None of these data sets was used to choose the automatic settings.
+The table counts the data sets on which BSSCL-GBM was better : worse by more than 0.001 (the RMSE is divided by the standard deviation
+of the target). Bold = statistically clear (Wilcoxon signed-rank test, p < 0.05). None of these data sets was used to choose the
+automatic settings.
 
 | BSSCL-GBM against | ROC-AUC, 52 data sets | Log loss, 52 data sets | RMSE, 20 data sets | ROC-AUC, 100 small imbalanced data sets |
 | :--- | :---: | :---: | :---: | :---: |

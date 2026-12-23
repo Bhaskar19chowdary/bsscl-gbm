@@ -139,6 +139,12 @@ def test_onnx_gives_the_same_answers(K, missing, tmp_path):
         assert np.abs(out[0][:, 0] - m.predict(X)).max() < 1e-5
 
 
+def test_automatic_learning_rate_rises_only_for_large_tables():
+    from bsscl_gbm.estimator import auto_settings
+    rate = [auto_settings(n, 20, 2)["learning_rate"] for n in (100, 10_000, 100_000, 200_000, 1_000_000)]
+    assert rate[:3] == [0.08] * 3 and 0.08 < rate[3] < rate[4] < 0.15
+
+
 @pytest.mark.parametrize("K,missing", [(2, 0.2), (3, 0.0), (0, 0.0)])
 def test_onnx_with_64_bit_numbers(K, missing, tmp_path):
     ort = pytest.importorskip("onnxruntime")

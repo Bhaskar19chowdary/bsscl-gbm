@@ -44,10 +44,11 @@ their old predictions.
 - `export_to_onnx(..., dtype='float64')` for programs that send 64-bit numbers.
 
 ### Changed
-- **Automatic settings**, chosen on 73 data sets and confirmed on 186 others: learning rate 0.08, 255 bins, smallest leaf weight 0.001,
+- **Automatic settings**, chosen on 73 data sets and confirmed on 186 others: learning rate 0.08 (more above 100,000 rows), 255 bins, smallest leaf weight 0.001,
   all columns up to 10 columns and 60 % above, `reg_lambda=3`. Data sets on which 1.1.0 is better : worse than 1.0.1 by more than 0.001,
   none of them used for the choice: ROC-AUC 29 : 5 and log loss 42 : 6 on 52 general sets, ROC-AUC 42 : 18 on 100 small imbalanced sets,
-  PR-AUC 9 : 3 on 14 rare-event sets, RMSE 10 : 9 on 20 sets with numbers. After tuning, both versions are equal (39 sets).
+  PR-AUC 10 : 3 on 14 rare-event sets, RMSE 10 : 9 on 20 sets with numbers. On 23 large tables (12,000 to 230,000 rows) the log loss or
+  RMSE is lower on 14 and higher on 4 (by more than 0.1 %). After tuning, both versions are equal (39 sets).
 - **New engine** (seconds for 100 trees of depth 6, 20 columns, 2 cores, both versions in turn on the same computer):
 
   | | 1.0.1 | 1.1.0 |

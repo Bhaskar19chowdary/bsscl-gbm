@@ -47,8 +47,9 @@ def auto_settings(n, p, K):
         rounds = max(200, min(400, n // 8))
     else:
         rounds = max(250, min(500, n // 6))
+    rate = 0.08 * max(1.0, n / 100_000) ** 0.25           # many rows: larger steps, because the number of rounds stays the same
     return {
-        "n_estimators": rounds, "max_depth": depth, "learning_rate": 0.08, "n_bins": 255, "min_child_weight": 1e-3, "gamma": 0.0,
+        "n_estimators": rounds, "max_depth": depth, "learning_rate": rate, "n_bins": 255, "min_child_weight": 1e-3, "gamma": 0.0,
         "subsample": 0.5 if n > 1_000_000 else 0.75 if n > 20_000 else 0.8,
         "colsample_bytree": 1.0 if p <= 10 else 0.6,
         "max_leaves": 63 if n > 10_000 else 15 if n < 2_000 else 31}
@@ -149,7 +150,7 @@ class HybridHistGBMNumbaV1_0_1(BaseEstimator):
     max_depth : int, None or 'auto'
         Largest depth of a tree; None = no limit. 'auto' = 3 to 6 (up to 8 for more than 10 classes), growing with the rows.
     learning_rate : float or 'auto'
-        'auto' = 0.08.
+        'auto' = 0.08, and more above 100,000 rows (0.14 for a million).
     n_bins : int or 'auto'
         Largest number of bins per column. 'auto' = 255, which fits into 8 bits together with the bin for missing values.
     reg_lambda : float
