@@ -83,3 +83,8 @@ webhook_*.json
 
 # Benchmark runner scripts (at root level)
 /run_*.py
+
+# Files of benchmarks/compare_libraries.py
+benchmarks/data/
+benchmarks/my_results.csv
+!benchmarks/results_1.1.0.csv

@@ -60,9 +60,9 @@ def test_performance_regression():
     X = np.random.RandomState(42).randn(5000, 20)
     y = np.random.RandomState(42).randint(0, 3, size=5000)
     
-    # Warmup Numba JIT first so compilation time isn't counted
+    # Warmup Numba JIT first so compilation time isn't counted (same size: large tables use a compiled part of their own)
     warmup_model = HybridHistGBMNumbaV1_0_1(n_estimators=1, max_depth=2)
-    warmup_model.fit(X[:100], y[:100])
+    warmup_model.fit(X, y)
     
     start_time = time.perf_counter()
     

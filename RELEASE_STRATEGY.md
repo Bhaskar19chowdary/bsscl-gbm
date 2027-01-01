@@ -13,14 +13,15 @@ Our release process is fully automated via GitHub Actions to eliminate human err
 
 ### How to Trigger a Release:
 1. Ensure `CHANGELOG.md` is updated with the new version notes.
-2. Update the `version` field in `pyproject.toml`.
+2. Update the version in `pyproject.toml`, `src/bsscl_gbm/__init__.py` and `CITATION.cff` (`tests/test_docs.py` checks that they agree).
 3. Create a Git tag matching the version:
    ```bash
-   git tag v1.0.1
-   git push origin v1.0.1
+   git tag v1.1.0
+   git push origin v1.1.0
    ```
 4. The `.github/workflows/publish.yml` action will automatically trigger. It will:
    - Build the `.tar.gz` (SDist) and `.whl` (Wheel).
+   - Install the wheel in a clean environment and run the tests with it.
    - Publish securely to PyPI using OIDC Trusted Publishing (no API tokens required).
    - Generate a GitHub Release with automated notes.
 

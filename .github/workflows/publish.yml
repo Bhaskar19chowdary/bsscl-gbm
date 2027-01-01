@@ -29,6 +29,16 @@ jobs:
       - name: Build Source Distribution and Wheel
         run: python -m build
 
+      - name: Test the package as a user installs it (a broken package is not published)
+        run: |
+          python -m venv clean
+          clean/bin/pip install dist/*.whl pytest pandas
+          mkdir check
+          cp -r tests docs README.md CHANGELOG.md CITATION.cff pyproject.toml check/
+          sed -i '/^pythonpath/d' check/pyproject.toml
+          cd check
+          ../clean/bin/python -m pytest tests -m "not stress"
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
